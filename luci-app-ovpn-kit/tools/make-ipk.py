@@ -212,9 +212,9 @@ def main():
 
     src, out_path, version, pkg_name, depends = sys.argv[1:6]
 
-    # release 号：前一版 postinst 因权限问题配置失败，提号可让 opkg
-    # 把同版本重新当作升级处理，强制重跑配置脚本
-    release = os.environ.get("IPK_RELEASE", "2")
+    # release 号：每次功能更新都要提，否则同版本重传会被 opkg
+    # 判定为「已是最新」而跳过安装
+    release = os.environ.get("IPK_RELEASE", "3")
 
     # 临时目录放系统 temp，避免污染 dist/
     work = tempfile.mkdtemp(prefix="ipk-work-")
