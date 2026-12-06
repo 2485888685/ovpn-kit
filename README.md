@@ -258,6 +258,24 @@ UPDATE_REPO=你的GitHub用户名/ovpn-kit
 
 升级只替换程序文件，**不会动** `/etc/config/ovpn-kit`（界面里改的配置）和 `ovpn-kit.conf.local`（你的域名与内网地址）。
 
+#### 升级时的 `resolve_conffiles` 提示
+
+`/etc/config/ovpn-kit` 在包里被声明为 conffile（用户可改配置）。只要你改过它（首次安装的自动探测就会改），升级时 opkg 会报：
+
+```
+* resolve_conffiles: Existing conffile /etc/config/ovpn-kit is different from
+  the conffile in the new package. The new conffile will be placed at
+  /etc/config/ovpn-kit-opkg.
+```
+
+**这不是错误，是 opkg 在保护你的配置**：它保留你现有的那份，把包里的默认版本另存为 `/etc/config/ovpn-kit-opkg`。升级本身已经成功。
+
+那个 `-opkg` 后缀的文件是残留，删掉即可，每次都只会生成一个，不会累积：
+
+```sh
+rm -f /etc/config/ovpn-kit-opkg
+```
+
 ### 界面能做什么
 
 - **健康度总览**：一眼看出正常 / 注意 / 故障，带 OK/WARN/FAIL 计数和环境信息
