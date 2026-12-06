@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.2.2"
+OVPN_KIT_VERSION="1.3.0"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -1242,9 +1242,18 @@ cmd_status() {
 # 这里把耗时操作丢后台，调用方立刻拿到 job id，之后轮询 job status / log。
 cmd_run() {
   case "${1:-}" in
-    doctor|fix|status) ;;
-    *) say "不支持的异步命令: ${1:-}（仅 doctor|fix|status）"; return 1 ;;
+    doctor|fix|status|update) ;;
+    *) say "不支持的异步命令: ${1:-}（仅 doctor|fix|status|update）"; return 1 ;;
   esac
+  # 参数最终会被拼进 sh -c，只放行字母、数字与 - . / _ ，
+  # 否则任何 shell 元字符（; | $ ` 等）都是命令注入
+  for _a in "$@"; do
+    case "$_a" in
+      *[!a-zA-Z0-9./_-]*)
+        say "非法参数: $_a"
+        return 1 ;;
+    esac
+  done
   mkdir -p "$RUN_DIR" 2>/dev/null || { say "无法创建 $RUN_DIR"; return 1; }
   _id="$(date +%s)$$"
   _log="$RUN_DIR/$_id.log"
@@ -1328,9 +1337,9 @@ cmd_capabilities() {
 # 安装仍走 opkg，避免绕过包管理器造成文件状态不一致。
 http_get() {
   # 不加 -f：404 时也要拿到响应体，才能把 GitHub 的错误原因转述给用户
-  if has curl; then curl -sSL --max-time 12 "$1" 2>/dev/null; return; fi
-  if has uclient-fetch; then uclient-fetch -q -O - -T 12 "$1" 2>/dev/null; return; fi
-  if has wget; then wget -q -O - -T 12 "$1" 2>/dev/null; return; fi
+  if has curl; then curl -sSL --max-time 20 "$1" 2>/dev/null; return; fi
+  if has uclient-fetch; then uclient-fetch -q -O - -T 20 "$1" 2>/dev/null; return; fi
+  if has wget; then wget -q -O - -T 20 "$1" 2>/dev/null; return; fi
   return 1
 }
 
@@ -1348,67 +1357,302 @@ ver_gt() {
   }'
 }
 
+# ---------- 升级：检查 / 安装 / 自动 ----------
+# 只从 GitHub Release 取 ipk。下载后先校验外层结构与 SHA256，
+# 任一步失败即中止，绝不拿半个文件去 opkg install。
+
+http_download() {
+  if has curl; then curl -fsSL --max-time 90 -o "$2" "$1" 2>/dev/null; return $?; fi
+  if has uclient-fetch; then uclient-fetch -q -O "$2" -T 90 "$1" 2>/dev/null; return $?; fi
+  if has wget; then wget -q -O "$2" -T 90 "$1" 2>/dev/null; return $?; fi
+  return 1
+}
+
+_sha256_of() {
+  if has sha256sum; then sha256sum "$1" 2>/dev/null | awk '{print $1}'; return 0; fi
+  if has openssl; then openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'; return 0; fi
+  return 1
+}
+
+# 不依赖 api.github.com 的兜底路径。
+# 部分网络下 API 域名会被代理拦截，而 github.com 正常。
+# 入口用 releases.atom（约 2KB），不用 /releases 页面（约 190KB，
+# 慢链路上十几秒拉不完），全程 GET，busybox wget 也能跑。
+_update_query_web() {
+  _atom=$(http_get "https://github.com/${_u_repo}/releases.atom")
+  [ -z "$_atom" ] && return 1
+  _tag=$(printf '%s\n' "$_atom" | grep -oE 'releases/tag/[^"]+' | head -n1 | sed 's|.*/tag/||')
+  [ -z "$_tag" ] && return 1
+  _u_latest="$_tag"
+  _frag=$(http_get "https://github.com/${_u_repo}/releases/expanded_assets/${_u_latest}")
+  if [ -n "$_frag" ]; then
+    _u_url=$(printf '%s\n' "$_frag" | grep -oE 'href="[^"]*\.ipk"' | head -n1 | sed 's/^href="//; s/"$//')
+    _u_sha_url=$(printf '%s\n' "$_frag" | grep -oE 'href="[^"]*SHA256SUMS\.txt"' | head -n1 | sed 's/^href="//; s/"$//')
+    case "$_u_url" in /*) _u_url="https://github.com${_u_url}" ;; esac
+    case "$_u_sha_url" in /*) _u_sha_url="https://github.com${_u_sha_url}" ;; esac
+  fi
+  if ver_gt "$_u_latest" "$_u_cur"; then _u_new=1; fi
+  return 0
+}
+
+# 查最新 Release，填充 _u_* 全局；成功返回 0
+_update_query() {
+  _u_repo="${1:-${UPDATE_REPO:-$(uci_or update_repo "")}}"
+  _u_cur="$OVPN_KIT_VERSION"
+  _u_latest=""; _u_url=""; _u_sha_url=""; _u_err=""; _u_new=0
+  if [ -z "$_u_repo" ]; then
+    _u_err="未配置仓库（ovpn-kit.conf 里的 UPDATE_REPO，格式 owner/repo）"
+    return 1
+  fi
+  _body=$(http_get "https://api.github.com/repos/${_u_repo}/releases/latest")
+  if [ -z "$_body" ]; then
+    # API 不可达，改走网页；两条路都失败才算失败
+    _update_query_web && return 0
+    _u_err="请求 GitHub 失败（API 与网页均不可达），检查网络或 DNS"
+    return 1
+  fi
+  if printf '%s' "$_body" | grep -q '"message"'; then
+    # 404 / 403 限流都会走到这里，把 GitHub 给的原因带出去
+    _u_err="$(printf '%s' "$_body" | grep -o '"message": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')"
+    _u_err="GitHub 返回：${_u_err:-未知错误}"
+    return 1
+  fi
+  _u_latest=$(printf '%s\n' "$_body" | grep -o '"tag_name": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
+  _u_url=$(printf '%s\n' "$_body" | grep -o '"browser_download_url": *"[^"]*\.ipk"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
+  _u_sha_url=$(printf '%s\n' "$_body" | grep -o '"browser_download_url": *"[^"]*SHA256SUMS\.txt"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
+  if [ -z "$_u_latest" ]; then
+    _u_err="未能从响应里解析出版本号"
+    return 1
+  fi
+  if ver_gt "$_u_latest" "$_u_cur"; then _u_new=1; fi
+  return 0
+}
+
+# 把检查结果落到缓存，供 LuCI 读，避免每次刷新都去请求 GitHub
+_update_cache_write() {
+  mkdir -p "$RUN_DIR" 2>/dev/null || return 0
+  {
+    printf '{"current":"%s","latest":"%s","update_available":%s,"url":"%s","repo":"%s","error":"%s","checked_at":"%s"}\n' \
+      "$(jesc "$_u_cur")" "$(jesc "$_u_latest")" "$_u_new" "$(jesc "$_u_url")" \
+      "$(jesc "$_u_repo")" "$(jesc "$_u_err")" "$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null)"
+  } > "$RUN_DIR/update.json.tmp" 2>/dev/null && mv -f "$RUN_DIR/update.json.tmp" "$RUN_DIR/update.json" 2>/dev/null
+}
+
+cmd_update_status() {
+  if [ -f "$RUN_DIR/update.json" ]; then
+    # 缓存里的 current 可能是升级前写的，用当前运行的版本覆盖，
+    # 避免刚升级完页面还显示旧版本号
+    sed "s/\"current\":\"[^\"]*\"/\"current\":\"$OVPN_KIT_VERSION\"/" "$RUN_DIR/update.json"
+  else
+    printf '{"current":"%s","latest":"","update_available":0,"url":"","repo":"%s","error":"","checked_at":""}\n' \
+      "$OVPN_KIT_VERSION" "$(jesc "${UPDATE_REPO:-}")"
+  fi
+}
+
 cmd_update_check() {
   detect_config
-  _repo="${1:-${UPDATE_REPO:-$(uci_or update_repo "")}}"
-  _cur="$OVPN_KIT_VERSION"
-  _latest=""
-  _url=""
-  _err=""
-
-  if [ -z "$_repo" ]; then
-    _err="未配置仓库（ovpn-kit.conf 里的 UPDATE_REPO，格式 owner/repo）"
-  else
-    _body=$(http_get "https://api.github.com/repos/${_repo}/releases/latest")
-    if [ -z "$_body" ]; then
-      _err="请求 GitHub 失败，检查网络或 DNS"
-    elif printf '%s' "$_body" | grep -q '"message"'; then
-      # 404 / 403 限流都会走到这里，把 GitHub 给的原因带出去
-      _err="$(printf '%s' "$_body" | grep -o '"message": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')"
-      _err="GitHub 返回：${_err:-未知错误}"
-    fi
-    if [ -z "$_err" ]; then
-      _latest=$(printf '%s\n' "$_body" | grep -o '"tag_name": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
-      _url=$(printf '%s\n' "$_body" | grep -o '"browser_download_url": *"[^"]*\.ipk"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
-      [ -z "$_latest" ] && _err="未能从响应里解析出版本号"
-    fi
-  fi
-
-  _hasnew=0
-  if [ -z "$_err" ] && ver_gt "$_latest" "$_cur"; then
-    _hasnew=1
-  fi
+  _update_query "$@"
+  _rc=$?
+  _update_cache_write
 
   if [ "$OUTPUT_MODE" = "json" ]; then
-    printf '{"current":"%s","latest":"%s","update_available":%s,"url":"%s","repo":"%s","error":"%s"}\n' \
-      "$(jesc "$_cur")" "$(jesc "$_latest")" "$_hasnew" "$(jesc "$_url")" "$(jesc "$_repo")" "$(jesc "$_err")"
-    return 0
+    cat "$RUN_DIR/update.json" 2>/dev/null || cmd_update_status
+    return $_rc
   fi
 
-  if [ -n "$_err" ]; then
-    warn "升级检查失败：$_err"
+  if [ -n "$_u_err" ]; then
+    warn "升级检查失败：$_u_err"
     return 1
   fi
 
-  inf "仓库      $_repo"
-  inf "当前版本  $_cur"
-  inf "最新发布  $_latest"
-  if [ "$_hasnew" = "1" ]; then
+  inf "仓库      $_u_repo"
+  inf "当前版本  $_u_cur"
+  inf "最新发布  $_u_latest"
+  if [ "$_u_new" = "1" ]; then
     ok "有新版本可用"
-    if [ -n "$_url" ]; then
-      inf "下载地址  $_url"
+    if [ -n "$_u_url" ]; then
+      inf "下载地址  $_u_url"
       say ""
-      say "  安装方式（路由器上执行）："
-      say "    wget -O /tmp/okv.ipk '$_url'"
-      say "    opkg install /tmp/okv.ipk"
-      say "  或在 LuCI 里上传该 ipk。"
+      say "  一条命令升级："
+      say "    $0 update install"
     else
       warn "该 Release 未附带 .ipk 资产，到 Release 页面查看"
-      inf "https://github.com/${_repo}/releases/latest"
+      inf "https://github.com/${_u_repo}/releases/latest"
     fi
   else
     ok "已是最新版本"
   fi
+}
+
+cmd_update_install() {
+  detect_config
+  if ! _update_query "$@"; then
+    [ "$OUTPUT_MODE" = "json" ] && printf '{"updated":false,"error":"%s"}\n' "$(jesc "$_u_err")"
+    warn "升级失败：$_u_err"
+    return 1
+  fi
+
+  inf "当前版本  $_u_cur"
+  inf "最新发布  $_u_latest"
+
+  if [ "$_u_new" != "1" ]; then
+    ok "已是最新版本，无需升级"
+    [ "$OUTPUT_MODE" = "json" ] && printf '{"updated":false,"current":"%s","latest":"%s"}\n' "$(jesc "$_u_cur")" "$(jesc "$_u_latest")"
+    return 0
+  fi
+
+  if [ -z "$_u_url" ]; then
+    warn "该 Release 未附带 .ipk 资产，无法自动安装"
+    return 1
+  fi
+
+  _tmp="/tmp/ovpn-kit-${_u_latest}.ipk"
+  inf "下载      $_u_url"
+  if ! http_download "$_u_url" "$_tmp"; then
+    warn "下载失败：路由器可能不支持 HTTPS，或网络不可达"
+    rm -f "$_tmp"
+    return 1
+  fi
+  if [ ! -s "$_tmp" ]; then
+    warn "下载到的文件为空，已中止"
+    rm -f "$_tmp"
+    return 1
+  fi
+
+  # 结构校验：ipk 是 gzip(tar)，截断的下载会在这里被挡住
+  if ! tar tzf "$_tmp" 2>/dev/null | grep -q 'debian-binary'; then
+    warn "下载的文件不是完整 ipk（gzip 或 tar 结构损坏），已中止，现有安装未改动"
+    rm -f "$_tmp"
+    return 1
+  fi
+
+  # 校验和：Release 附带 SHA256SUMS.txt 时必须匹配
+  if [ -n "$_u_sha_url" ]; then
+    _sums=$(http_get "$_u_sha_url")
+    _base=$(basename "$_u_url")
+    _want=$(printf '%s\n' "$_sums" | awk -v n="$_base" '$2 == n || $2 == "*"n {print $1}' | head -n1)
+    _got=$(_sha256_of "$_tmp")
+    if [ -n "$_want" ] && [ -n "$_got" ] && [ "$_want" != "$_got" ]; then
+      warn "校验和不匹配（期望 $_want 实际 $_got），已中止，现有安装未改动"
+      rm -f "$_tmp"
+      return 1
+    fi
+    [ -z "$_want" ] && warn "SHA256SUMS.txt 中没有 $_base，跳过校验和比对"
+  else
+    warn "该 Release 未附带 SHA256SUMS.txt，只做了结构校验"
+  fi
+
+  inf "安装      $_tmp"
+  if has opkg; then
+    opkg install "$_tmp" > /tmp/ovpn-kit-opkg.log 2>&1
+    _rc=$?
+    tail -n 20 /tmp/ovpn-kit-opkg.log 2>/dev/null
+  elif [ -x /usr/libexec/package-manager-call ]; then
+    /usr/libexec/package-manager-call install "$_tmp" > /tmp/ovpn-kit-opkg.log 2>&1
+    _rc=$?
+    tail -n 20 /tmp/ovpn-kit-opkg.log 2>/dev/null
+  else
+    warn "找不到 opkg / package-manager-call，无法安装"
+    rm -f "$_tmp"
+    return 1
+  fi
+  rm -f "$_tmp" /tmp/ovpn-kit-opkg.log /etc/config/ovpn-kit-opkg
+
+  if [ "$_rc" != "0" ]; then
+    warn "opkg 返回 $_rc，升级未完成"
+    return 1
+  fi
+
+  # 服务在跑就重启，让新引擎立刻生效；没启用则跳过
+  if /etc/init.d/ovpn-kit enabled >/dev/null 2>&1; then
+    /etc/init.d/ovpn-kit restart >/dev/null 2>&1
+  fi
+
+  ok "升级完成：$_u_cur -> $_u_latest"
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    printf '{"updated":true,"from":"%s","to":"%s"}\n' "$(jesc "$_u_cur")" "$(jesc "$_u_latest")"
+  fi
+}
+
+# 自动更新：cron 每天跑一次 auto-run
+cmd_update_auto() {
+  _ct=/etc/crontabs/root
+  _tag='ovpn-kit\.sh update auto-run'
+  case "${1:-status}" in
+    on)
+      _mode="${2:-check}"
+      case "$_mode" in
+        check|install) ;;
+        *) warn "模式只能是 check（只检查）或 install（自动安装）"; return 1 ;;
+      esac
+      mkdir -p /etc/crontabs /etc/ovpn-kit 2>/dev/null
+      [ -f "$_ct" ] || : > "$_ct"
+      grep -v "$_tag" "$_ct" > "$_ct.okv" 2>/dev/null
+      printf '17 4 * * * /usr/share/ovpn-kit/ovpn-kit.sh update auto-run %s >> /etc/ovpn-kit/update.log 2>&1\n' "$_mode" >> "$_ct.okv"
+      mv -f "$_ct.okv" "$_ct"
+      /etc/init.d/cron restart >/dev/null 2>&1
+      ok "已开启每日自动更新（04:17，模式 $_mode）" ;;
+    off)
+      if [ -f "$_ct" ] && grep -q "$_tag" "$_ct" 2>/dev/null; then
+        grep -v "$_tag" "$_ct" > "$_ct.okv" 2>/dev/null
+        mv -f "$_ct.okv" "$_ct"
+        /etc/init.d/cron restart >/dev/null 2>&1
+        ok "已关闭自动更新"
+      else
+        inf "自动更新本来就没开启"
+      fi ;;
+    status)
+      if crontab -l 2>/dev/null | grep -q 'ovpn-kit\.sh update auto-run'; then
+        _m=$(crontab -l 2>/dev/null | grep 'ovpn-kit\.sh update auto-run' | awk '{print $NF}' | head -n1)
+        if [ "$OUTPUT_MODE" = "json" ]; then
+          printf '{"enabled":1,"mode":"%s"}\n' "$(jesc "$_m")"
+        else
+          ok "自动更新已开启（模式 ${_m:-check}）"
+        fi
+      else
+        if [ "$OUTPUT_MODE" = "json" ]; then printf '{"enabled":0,"mode":""}\n'; else inf "自动更新未开启"; fi
+      fi ;;
+    *) say "用法: $0 update auto on check|install | off | status"; return 1 ;;
+  esac
+}
+
+# cron 入口：把自己和输出都记到 /etc/ovpn-kit/update.log
+cmd_update_run() {
+  _mode="${1:-check}"
+  detect_config
+  _log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*"; }
+  if ! _update_query; then
+    _log "检查失败：$_u_err"
+    return 1
+  fi
+  if [ "$_u_new" != "1" ]; then
+    _log "已是最新（$_u_cur）"
+    return 0
+  fi
+  _log "发现新版本 $_u_latest（当前 $_u_cur）"
+  if [ "$_mode" = "install" ]; then
+    if cmd_update_install > /dev/null 2>&1; then
+      _log "自动升级完成：$_u_cur -> $_u_latest"
+    else
+      _log "自动升级失败，保持原版本"
+      return 1
+    fi
+  else
+    _log "仅检查模式，未安装；执行 $0 update install 可升级"
+  fi
+}
+
+cmd_update() {
+  _sub="${1:-check}"
+  shift 2>/dev/null || true
+  case "$_sub" in
+    check)    cmd_update_check "$@" ;;
+    install)  cmd_update_install "$@" ;;
+    status)   cmd_update_status ;;
+    auto)     cmd_update_auto "$@" ;;
+    auto-run) cmd_update_run "$@" ;;
+    *) say "用法: $0 update {check|install|status|auto on check|install|auto off|auto status}" ; return 1 ;;
+  esac
 }
 
 # 从 crontab 摘掉看门狗条目；摘到了返回 0
@@ -1565,5 +1809,6 @@ case "${1:-doctor}" in
   capabilities|cap) cmd_capabilities ;;
   probe-scan|probe) cmd_probe_scan ;;
   update-check|upgrade) shift; cmd_update_check "$@" ;;
-  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities|probe-scan|update-check}"; exit 1 ;;
+  update)   shift; cmd_update "$@" ;;
+  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities|probe-scan|update-check|update}"; exit 1 ;;
 esac

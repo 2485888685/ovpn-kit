@@ -59,6 +59,16 @@ jobs:
             exit 1
           }
 
+      - name: 生成校验和
+        if: startsWith(github.ref, 'refs/tags/v')
+        # 路由器上的 `update install` 会下载这个文件比对 SHA256，
+        # 校验和不匹配就中止，不会拿坏包去 opkg install
+        run: |
+          set -e
+          cd luci-app-ovpn-kit/dist
+          sha256sum *.ipk *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: 发布到 Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -66,9 +76,8 @@ jobs:
         run: |
           set -e
           TAG="$GITHUB_REF_NAME"
+          FILES="luci-app-ovpn-kit/dist/*.ipk luci-app-ovpn-kit/dist/*.tar.gz luci-app-ovpn-kit/dist/SHA256SUMS.txt"
           gh release view "$TAG" > /dev/null 2>&1 \
-            && gh release upload "$TAG" luci-app-ovpn-kit/dist/*.ipk luci-app-ovpn-kit/dist/*.tar.gz --clobber \
-            || gh release create "$TAG" \
-                 luci-app-ovpn-kit/dist/*.ipk \
-                 luci-app-ovpn-kit/dist/*.tar.gz \
+            && gh release upload "$TAG" $FILES --clobber \
+            || gh release create "$TAG" $FILES \
                  --title "$TAG" --generate-notes

@@ -26,6 +26,8 @@ var LEVEL = {
 var state = {
 	result: null,
 	caps: null,
+	update: null,
+	autoUpdate: null,
 	job: null,
 	autoRan: false
 };
@@ -112,7 +114,9 @@ return view.extend({
 		return Promise.all([
 			uci.load('ovpn-kit').catch(function() { return null; }),
 			run([ 'result' ]),
-			run([ 'capabilities', '--json' ])
+			run([ 'capabilities', '--json' ]),
+			run([ 'update', 'status' ]),
+			run([ 'update', 'auto', 'status', '--json' ])
 		]);
 	},
 
@@ -121,6 +125,8 @@ return view.extend({
 
 		state.result = parseJSON(data[1]);
 		state.caps = parseJSON(data[2]) || {};
+		state.update = parseJSON(data[3]) || {};
+		state.autoUpdate = parseJSON(data[4]) || {};
 
 		var nodes = [
 			E('h2', {}, [ 'OpenVPN 自愈' ]),
@@ -131,6 +137,7 @@ return view.extend({
 			E('div', { id: 'okv-status' }, [ this.renderStatus() ]),
 			E('div', { id: 'okv-progress', style: 'display:none' }),
 			E('div', { id: 'okv-groups' }, [ this.renderGroups() ]),
+			E('div', { id: 'okv-update' }, [ this.renderUpdate() ]),
 			E('div', { id: 'okv-config' }, [ this.renderConfig() ]),
 			E('div', { class: 'okv-foot' }, [ this.renderCapsText() ])
 		];
@@ -478,6 +485,177 @@ return view.extend({
 			.then(function() { return self.refreshResult(); })
 			.catch(function(err) {
 				ui.addNotification(null, E('p', {}, [ '诊断失败：' + err ]), 'danger');
+			})
+			.then(function() {
+				if (btn) btn.disabled = false;
+			});
+	},
+
+	renderUpdate: function() {
+		var self = this;
+		var u = state.update || {};
+		var a = state.autoUpdate || {};
+		var cur = u.current || (state.result && state.result.version) || '—';
+
+		var lines = [];
+
+		lines.push(E('div', { class: 'cbi-value' }, [
+			E('label', { class: 'cbi-value-title' }, [ '当前版本' ]),
+			E('div', { class: 'cbi-value-field' }, [ E('strong', {}, [ cur ]) ])
+		]));
+
+		if (u.error) {
+			lines.push(E('div', { class: 'cbi-value' }, [
+				E('label', { class: 'cbi-value-title' }, [ '检查结果' ]),
+				E('div', { class: 'cbi-value-field' }, [
+					E('span', { style: 'color:#c00' }, [ u.error ])
+				])
+			]));
+		} else if (u.latest) {
+			var hasNew = u.update_available === 1 || u.update_available === true;
+			lines.push(E('div', { class: 'cbi-value' }, [
+				E('label', { class: 'cbi-value-title' }, [ '最新版本' ]),
+				E('div', { class: 'cbi-value-field' }, [
+					E('strong', {}, [ u.latest ]),
+					' ',
+					E('span', { style: hasNew ? 'color:#c00' : 'color:#080' },
+						[ hasNew ? '（有新版本）' : '（已是最新）' ]),
+					u.checked_at ? E('span', { class: 'cbi-value-description' },
+						[ '检查于 ' + prettyTime(u.checked_at) ]) : ''
+				])
+			]));
+		} else {
+			lines.push(E('div', { class: 'cbi-value' }, [
+				E('label', { class: 'cbi-value-title' }, [ '检查结果' ]),
+				E('div', { class: 'cbi-value-field' }, [
+					E('span', { class: 'cbi-value-description' }, [ '尚未检查过' ])
+				])
+			]));
+		}
+
+		var sel = E('select', { id: 'okv-auto-mode', class: 'cbi-input-select' }, [
+			E('option', { value: 'off' }, [ '关闭' ]),
+			E('option', { value: 'check' }, [ '每天检查，发现新版本只写日志' ]),
+			E('option', { value: 'install' }, [ '每天检查并自动安装' ])
+		]);
+		sel.value = a.enabled ? (a.mode === 'install' ? 'install' : 'check') : 'off';
+
+		return E('div', { class: 'cbi-section' }, [
+			E('h3', {}, [ '版本与升级' ]),
+			E('p', { class: 'cbi-section-descr' }, [
+				'从 GitHub Release 检查并安装新版本。升级只替换程序文件，',
+				'不会动 /etc/config/ovpn-kit 和你的私有配置。'
+			]),
+			E('div', {}, lines),
+			E('div', { class: 'cbi-value' }, [
+				E('label', { class: 'cbi-value-title' }, [ '自动更新' ]),
+				E('div', { class: 'cbi-value-field' }, [
+					sel,
+					E('span', { class: 'cbi-value-description' }, [ '每天 04:17 执行一次' ])
+				])
+			]),
+			E('div', { class: 'okv-actions' }, [
+				E('button', {
+					class: 'btn cbi-button',
+					click: function(ev) { self.handleUpdateCheck(ev); }
+				}, [ '检查更新' ]),
+				' ',
+				E('button', {
+					class: 'btn cbi-button cbi-button-apply',
+					click: function(ev) { self.handleUpdateInstall(ev); }
+				}, [ '立即升级' ]),
+				' ',
+				E('button', {
+					class: 'btn cbi-button cbi-button-save',
+					click: function(ev) { self.handleAutoSave(ev); }
+				}, [ '保存自动更新设置' ])
+			])
+		]);
+	},
+
+	handleUpdateCheck: function(ev) {
+		var self = this;
+		var btn = ev && ev.target;
+
+		if (state.job) {
+			ui.addNotification(null, E('p', {}, [ '已有任务在执行，请稍候。' ]), 'info');
+			return;
+		}
+
+		if (btn) btn.disabled = true;
+
+		return this.startJob('update check', '正在检查更新…')
+			.then(function() { return run([ 'update', 'status' ]); })
+			.then(function(res) {
+				state.update = parseJSON(res) || {};
+				mount('okv-update', self.renderUpdate());
+			})
+			.catch(function(err) {
+				ui.addNotification(null, E('p', {}, [ '检查失败：' + err ]), 'danger');
+			})
+			.then(function() {
+				if (btn) btn.disabled = false;
+			});
+	},
+
+	handleUpdateInstall: function(ev) {
+		var self = this;
+		var btn = ev && ev.target;
+
+		if (state.job) {
+			ui.addNotification(null, E('p', {}, [ '已有任务在执行，请稍候。' ]), 'info');
+			return;
+		}
+
+		return confirmDialog(
+			'确认升级',
+			'将从 GitHub 下载最新版本，校验结构与 SHA256 后交给 opkg 安装。' +
+			'校验不通过会中止，现有安装不受影响。确定继续？',
+			'开始升级'
+		).then(function(ok) {
+			if (!ok) return;
+
+			if (btn) btn.disabled = true;
+
+			return self.startJob('update install', '正在升级…')
+				.then(function() { return run([ 'update', 'status' ]); })
+				.then(function(res) {
+					state.update = parseJSON(res) || {};
+					mount('okv-update', self.renderUpdate());
+					ui.addNotification(null, E('p', {},
+						[ '升级任务已结束。若版本号未变，说明已是最新或校验被拒，可重新「检查更新」确认。' ]), 'info');
+				})
+				.catch(function(err) {
+					ui.addNotification(null, E('p', {}, [ '升级失败：' + err ]), 'danger');
+				})
+				.then(function() {
+					if (btn) btn.disabled = false;
+				});
+		});
+	},
+
+	handleAutoSave: function(ev) {
+		var self = this;
+		var btn = ev && ev.target;
+		var sel = byId('okv-auto-mode');
+		var mode = sel ? sel.value : 'off';
+		var args = (mode === 'off')
+			? [ 'update', 'auto', 'off' ]
+			: [ 'update', 'auto', 'on', mode ];
+
+		if (btn) btn.disabled = true;
+
+		return run(args)
+			.then(function() { return run([ 'update', 'auto', 'status', '--json' ]); })
+			.then(function(res) {
+				state.autoUpdate = parseJSON(res) || {};
+				mount('okv-update', self.renderUpdate());
+				ui.addNotification(null, E('p', {}, [
+					mode === 'off' ? '已关闭自动更新' : '自动更新已开启（每天 04:17）'
+				]), 'info');
+			})
+			.catch(function(err) {
+				ui.addNotification(null, E('p', {}, [ '保存失败：' + err ]), 'danger');
 			})
 			.then(function() {
 				if (btn) btn.disabled = false;

@@ -220,15 +220,15 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 也可以在路由器上直接装：
 
 ```sh
-wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.2.2/luci-app-ovpn-kit_1.2.2-1_all.ipk'
+wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.3.0/luci-app-ovpn-kit_1.3.0-1_all.ipk'
 opkg install /tmp/okv.ipk
 ```
 
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.2.2.tar.gz
-cd luci-app-ovpn-kit-1.2.2
+tar xzf luci-app-ovpn-kit-1.3.0.tar.gz
+cd luci-app-ovpn-kit-1.3.0
 sh install.sh 192.168.1.1
 ```
 
@@ -250,15 +250,52 @@ sh install.sh local
 UPDATE_REPO=你的GitHub用户名/ovpn-kit
 ```
 
-之后：
+#### 一条命令升级
 
 ```sh
-/usr/share/ovpn-kit/ovpn-kit.sh update-check
+/usr/share/ovpn-kit/ovpn-kit.sh update install
 ```
 
-它会查 GitHub 最新 Release，比版本号，有新版本就给出 ipk 直链和安装命令。也可以直接在 LuCI 上传新 ipk。
+它做四件事，任一步失败就中止，**不会拿半个文件去 `opkg install`**：
 
-升级只替换程序文件，**不会动** `/etc/config/ovpn-kit`（界面里改的配置）和 `ovpn-kit.conf.local`（你的域名与内网地址）。
+1. 查最新 Release，与本地版本按点分段比较
+2. 下载 ipk 到 `/tmp`
+3. 校验：`tar tzf` 能完整读出外层结构（截断的下载在这里被挡住），再比对 Release 附带的 `SHA256SUMS.txt`
+4. 交给 `opkg install`，完成后清掉 `/etc/config/ovpn-kit-opkg`，服务在跑就重启
+
+只查不装：
+
+```sh
+/usr/share/ovpn-kit/ovpn-kit.sh update check
+```
+
+#### 自动更新
+
+```sh
+# 每天 04:17 检查，有新版本只写日志
+/usr/share/ovpn-kit/ovpn-kit.sh update auto on check
+
+# 每天 04:17 检查并自动安装
+/usr/share/ovpn-kit/ovpn-kit.sh update auto on install
+
+# 查看当前设置 / 关闭
+/usr/share/ovpn-kit/ovpn-kit.sh update auto status
+/usr/share/ovpn-kit/ovpn-kit.sh update auto off
+```
+
+日志在 `/etc/ovpn-kit/update.log`。默认是关闭的，需要手动开。LuCI 页面「版本与升级」区域同样可以设置。
+
+自动安装仍然是先校验再安装，校验失败只是这一轮跳过，不会破坏现有安装。
+
+#### 两个域名，两条路
+
+版本查询优先走 `api.github.com`，失败则自动改用 `github.com` 的 `releases.atom`。这不是冗余设计——实测有网络环境下 `api.github.com` 被代理拦截（`CONNECT tunnel failed, 502`）而 `github.com` 正常，只依赖 API 会导致检查永远失败。
+
+Atom 源只有约 2KB，比发布页（约 190KB）轻一百倍，慢链路上也能拉完。
+
+#### 升级只动程序文件
+
+**不会动** `/etc/config/ovpn-kit`（界面里改的配置）和 `ovpn-kit.conf.local`（你的域名与内网地址）。
 
 #### 升级时的 `resolve_conffiles` 提示
 
