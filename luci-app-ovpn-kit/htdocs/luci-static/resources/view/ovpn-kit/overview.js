@@ -329,6 +329,18 @@ return view.extend({
 		});
 		dv.value = dInterval;
 
+		var hp = E('input', {
+			id: 'okv-home-probe', type: 'text', class: 'cbi-input-text',
+			style: 'width:170px', placeholder: '如 192.168.1.1'
+		});
+		hp.value = uci.get('ovpn-kit', 'main', 'home_probe') || '';
+
+		var hpBtn = E('button', {
+			class: 'btn cbi-button',
+			style: 'margin-left:6px',
+			click: function(ev) { self.handleProbeScan(ev); }
+		}, [ '自动探测' ]);
+
 		return E('div', { class: 'cbi-section' }, [
 			E('h3', {}, [ '看门狗（自动修复）' ]),
 			E('p', { class: 'cbi-section-descr' }, [
@@ -339,6 +351,18 @@ return view.extend({
 				E('div', { class: 'cbi-value-field' }, [
 					cb,
 					E('span', { class: 'cbi-value-description' }, [ '自动巡检并自愈' ])
+				])
+			]),
+			E('div', { class: 'cbi-value' }, [
+				E('label', { class: 'cbi-value-title' }, [ '家里网关' ]),
+				E('div', { class: 'cbi-value-field' }, [
+					hp,
+					hpBtn,
+					E('div', { class: 'cbi-value-description', style: 'margin-top:6px' }, [
+						'隧道对端内网的网关地址，用来判断「隧道真的通了」而不是只有进程在。' +
+						'留空则只按「进程 + 接口」判定，不会因为内网改网段而误判。' +
+						'改了家里网段后点「自动探测」重新定位。'
+					])
 				])
 			]),
 			E('div', { class: 'cbi-value' }, [
@@ -493,6 +517,37 @@ return view.extend({
 		});
 	},
 
+	/* 从隧道路由与 ovpn 配置反推候选网关，逐个 ping，取第一个可达的填入 */
+	handleProbeScan: function(ev) {
+		var btn = ev && ev.target;
+		var input = byId('okv-home-probe');
+
+		if (btn) btn.disabled = true;
+
+		return run([ 'probe-scan', '--json' ]).then(function(res) {
+			var d = parseJSON(res) || {};
+			var list = d.reachable || [];
+
+			if (!list.length) {
+				ui.addNotification(null, E('p', {}, [
+					'没有探测到可达的内网网关。隧道可能未建连，或网关不在网段的 .1 上，这种情况直接手填。'
+				]), 'warning');
+				return;
+			}
+
+			if (input) input.value = list[0];
+
+			ui.addNotification(null, E('p', {}, [
+				'探测到 ' + list.length + ' 个可达地址（' + list.join('、') + '），已填入 ' + list[0] +
+				'。点「保存设置」后生效。'
+			]), 'info');
+		}).catch(function(err) {
+			ui.addNotification(null, E('p', {}, [ '探测失败：' + err ]), 'danger');
+		}).then(function() {
+			if (btn) btn.disabled = false;
+		});
+	},
+
 	handleSave: function(ev) {
 		var btn = ev && ev.target;
 		var cb = byId('okv-wd-enabled');
@@ -504,10 +559,20 @@ return view.extend({
 		var interval = iv ? (iv.value || '5').replace(/\D/g, '') : '5';
 		var dInterval = dv ? (dv.value || '30').replace(/\D/g, '') : '30';
 		var mode = sm ? sm.value : 'cron';
+		var hpEl = byId('okv-home-probe');
+		var homeProbe = hpEl ? (hpEl.value || '').trim() : '';
 
 		if (!interval || interval === '0') interval = '5';
 		/* 常驻间隔过小会让 ping 探测互相叠加，低于 5 秒一律按 30 处理 */
 		if (!dInterval || parseInt(dInterval, 10) < 5) dInterval = '30';
+
+		/* 留空是合法状态：表示只用「进程 + 接口」两维判定，避免内网改网段后误判 */
+		if (homeProbe && !/^\d{1,3}(\.\d{1,3}){3}$/.test(homeProbe)) {
+			ui.addNotification(null, E('p', {}, [
+				'「家里网关」需要填 IPv4 地址，或者留空表示不做可达性探测。'
+			]), 'warning');
+			return;
+		}
 
 		if (btn) btn.disabled = true;
 
@@ -515,6 +580,7 @@ return view.extend({
 		uci.set('ovpn-kit', 'main', 'watchdog_interval', interval);
 		uci.set('ovpn-kit', 'main', 'mode', mode);
 		uci.set('ovpn-kit', 'main', 'daemon_interval', dInterval);
+		uci.set('ovpn-kit', 'main', 'home_probe', homeProbe);
 
 		var args = (enabled === '1') ? [ 'watchdog', 'on', mode ] : [ 'watchdog', 'off' ];
 

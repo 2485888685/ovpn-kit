@@ -518,25 +518,37 @@ doctor() {
 
   # --- 7. 运行时 ---
   hdr "7. 隧道运行时"
+  _alive=0
   if pgrep -f "[o]penvpn" >/dev/null 2>&1; then
+    _alive=1
     ok "openvpn 进程运行中 (pid $(pgrep -f '[o]penvpn' | head -n1))"
   else
     bad "openvpn 进程未运行"
     addfix restart_ovpn "启动 openvpn"
   fi
+  _ifup=0
   if ip link show "$OVPN_TUN" >/dev/null 2>&1; then
     ok "隧道接口 ${OVPN_TUN} 存在"
-    ip -4 addr show "$OVPN_TUN" 2>/dev/null | grep -q 'inet ' && ok "隧道已获取 IPv4 地址: $(ip -4 addr show "$OVPN_TUN" | grep 'inet ' | awk '{print $2}')" \
-      || warn "隧道接口没有 IPv4 地址"
+    if ip -4 addr show "$OVPN_TUN" 2>/dev/null | grep -q 'inet '; then
+      _ifup=1
+      ok "隧道已获取 IPv4 地址: $(ip -4 addr show "$OVPN_TUN" | grep 'inet ' | awk '{print $2}')"
+    else
+      warn "隧道接口没有 IPv4 地址"
+    fi
   else
     bad "隧道接口 ${OVPN_TUN} 不存在"
   fi
   if [ -n "$HOME_PROBE" ]; then
     if ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1; then
       ok "到家里 ${HOME_PROBE} 连通"
+    elif [ "$_alive" = "1" ] && [ "$_ifup" = "1" ]; then
+      # 隧道接口本身是好的，探测不通多半是内网网段换了地址
+      warn "到家里 ${HOME_PROBE} 不通，但隧道接口正常 —— 内网网段可能已变更，请在设置里更新「家里网关」或点「自动探测」"
     else
       bad "到家里 ${HOME_PROBE} 不通"
     fi
+  else
+    inf "未设置「家里网关」，跳过可达性探测（仅按进程 + 接口判定）"
   fi
   # 进程活着 != 连的是有效地址。openvpn 会跨软重启缓存已解析的 remote，
   # DDNS 换前缀后它可能一直连着旧地址 —— 从日志反查当前实际远端。
@@ -1110,7 +1122,13 @@ watch_once() {
       if [ "$_restarts" = "1" ]; then
         say "[$(date '+%F %T')] DDNS 已更新，重建隧道 (滑动窗口第 $_cnt 次)"
       else
-        say "[$(date '+%F %T')] 隧道异常 (alive=$_alive ifup=$_ifup reach=$_reach fails=$_fails)，执行自愈重启 (滑动窗口第 $_cnt 次)"
+        _hint=""
+        # 接口正常但探测目标不通，最常见的原因是家里换过内网网段，
+        # 这种误判会导致无谓重启，日志里点明方便排查
+        if [ "$_alive" = "1" ] && [ "$_ifup" = "1" ] && [ "$_reach" = "0" ]; then
+          _hint="；隧道接口正常但探测目标 ${HOME_PROBE} 不可达，若家里改过内网网段请更新「家里网关」"
+        fi
+        say "[$(date '+%F %T')] 隧道异常 (alive=$_alive ifup=$_ifup reach=$_reach fails=$_fails)，执行自愈重启 (滑动窗口第 $_cnt 次)${_hint}"
       fi
       /etc/init.d/firewall reload >/dev/null 2>&1
       # 用 restart_ovpn 而不是 init.d restart：确保换 PID 重新解析域名
@@ -1131,7 +1149,7 @@ watch_once() {
         _p=$((_p+1))
       done
       if [ "$_post_reach" != "1" ]; then
-        say "[$(date '+%F %T')] 重启后仍不可达，检查服务端是否在线 / IPv6 前缀是否变更"
+        say "[$(date '+%F %T')] 重启后仍不可达，检查服务端是否在线 / IPv6 前缀是否变更 / 家里内网网段是否改过"
       else
         say "[$(date '+%F %T')] 自愈成功，隧道已恢复连通"
       fi
@@ -1366,6 +1384,63 @@ cmd_watchdog() {
   [ "$OUTPUT_MODE" = "json" ] && json_result watchdog
 }
 
+# 自动探测「家里网关」：从隧道路由与 ovpn 配置里的 route 指令反推候选，
+# 逐个 ping 验证。改了内网网段后点一下即可重新定位，不用手算。
+cmd_probe_scan() {
+  detect_config
+  mkdir -p "$RUN_DIR" 2>/dev/null
+  _t="$RUN_DIR/probe.$$"
+
+  : > "$_t" 2>/dev/null
+  # 1) 实际路由表里走隧道接口的网段
+  ip route 2>/dev/null | awk -v d="$OVPN_TUN" '$0 ~ d && $1 ~ /\// {print $1}' >> "$_t" 2>/dev/null
+  # 2) ovpn 配置里声明的 route
+  if [ -n "$OVPN_CONF" ] && [ -f "$OVPN_CONF" ]; then
+    awk '/^[[:space:]]*route[[:space:]]/ {print $2}' "$OVPN_CONF" 2>/dev/null >> "$_t"
+  fi
+  # 3) 隧道接口的对端地址
+  ip -4 addr show "$OVPN_TUN" 2>/dev/null | sed -n 's/.*peer \([0-9.]*\).*/\1/p' >> "$_t" 2>/dev/null
+
+  _reach=""
+  for _c in $(sort -u "$_t" 2>/dev/null); do
+    [ -z "$_c" ] && continue
+    _ip=${_c%/*}
+    case "$_ip" in
+      *.*.*.*) ;;
+      *) continue ;;
+    esac
+    # 带掩码的网段取 .1 作网关；无掩码或 /31 /32 的按原地址试
+    if [ "$_ip" = "$_c" ] || [ "${_c#*/}" -ge 31 ] 2>/dev/null; then
+      _cand="$_ip"
+    else
+      _cand=$(printf '%s' "$_ip" | awk -F. '{print $1"."$2"."$3".1"}')
+    fi
+    case " $_reach " in *" $_cand "*) continue ;; esac
+    if ping -c 1 -W 2 "$_cand" >/dev/null 2>&1; then
+      _reach="$_reach $_cand"
+    fi
+  done
+  rm -f "$_t"
+
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    _json=""
+    for _r in $_reach; do
+      [ -n "$_json" ] && _json="$_json,"
+      _json="${_json}\"$_r\""
+    done
+    printf '{"current":"%s","reachable":[%s]}\n' "$(jesc "${HOME_PROBE:-}")" "$_json"
+  else
+    say "当前配置: ${HOME_PROBE:-<未设置>}"
+    if [ -n "$_reach" ]; then
+      say "可达候选:"
+      for _r in $_reach; do say "  $_r"; done
+    else
+      say "没有探测到可达的内网网关"
+      say "隧道可能未建连、服务端未推送路由，或网关不在网段的 .1 上（这种情况直接手填）"
+    fi
+  fi
+}
+
 # ---------- 入口 ----------
 case "${1:-doctor}" in
   doctor)   doctor ;;
@@ -1383,5 +1458,6 @@ case "${1:-doctor}" in
   watchdog) shift; cmd_watchdog "$@" ;;
   daemon)   cmd_daemon ;;
   capabilities|cap) cmd_capabilities ;;
+  probe-scan|probe) cmd_probe_scan ;;
   *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities}"; exit 1 ;;
 esac
