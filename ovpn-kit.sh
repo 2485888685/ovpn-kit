@@ -1,0 +1,1057 @@
+#!/bin/sh
+# ovpn-kit.sh - OpenWrt / mwrt OpenVPN 自诊断自愈工具包
+#
+# 子命令:
+#   doctor   只诊断，输出问题清单，不做任何修改
+#   fix      诊断 + 幂等修复 + 验收（失败自动回滚）
+#   watch    看门狗：巡检隧道、按需重启、跟踪 DDNS 变化（供 cron 调用）
+#   install  把工具包装到路由器并注册 cron
+#   uninstall 卸载并回滚
+#   status   快速状态摘要
+#   backup   手工备份
+#
+# 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
+
+OVPN_KIT_VERSION="1.1.0"
+
+# ---------- 路径与配置加载 ----------
+SELF="$0"
+case "$SELF" in
+  /*) ;;
+  *) SELF="$(pwd)/$SELF" ;;
+esac
+SELF_DIR="$(dirname "$SELF")"
+
+CONF_FILE="${OVPN_KIT_CONF:-}"
+if [ -z "$CONF_FILE" ]; then
+  if [ -f "$SELF_DIR/ovpn-kit.conf" ]; then
+    CONF_FILE="$SELF_DIR/ovpn-kit.conf"
+  elif [ -f "/etc/ovpn-kit/ovpn-kit.conf" ]; then
+    CONF_FILE="/etc/ovpn-kit/ovpn-kit.conf"
+  fi
+fi
+[ -f "$CONF_FILE" ] && . "$CONF_FILE"
+
+# ---------- 默认值 ----------
+OVPN_UCI_SECTION="${OVPN_UCI_SECTION:-vpn}"
+OVPN_CONF="${OVPN_CONF:-}"
+OVPN_DOMAIN="${OVPN_DOMAIN:-}"
+OVPN_PORT="${OVPN_PORT:-}"
+OVPN_TUN="${OVPN_TUN:-tun0}"
+OVPN_REMOTE_FAMILY="${OVPN_REMOTE_FAMILY:-auto}"
+OVPN_USE_HOSTNAME="${OVPN_USE_HOSTNAME:-1}"
+HOME_PROBE="${HOME_PROBE:-}"
+HOME_LAN_CIDR="${HOME_LAN_CIDR:-}"
+DOH_URL="${DOH_URL:-https://dns.alidns.com/resolve}"
+DOH_FALLBACK="${DOH_FALLBACK:-https://doh.pub/dns-query}"
+DNSSQ_CNF_DIR="${DNSSQ_CNF_DIR:-/etc/dnsmasq.d}"
+DNSSQ_OVERRIDE_FILE="${DNSSQ_OVERRIDE_FILE:-00-vpn-ddns.conf}"
+OPENCLASH="${OPENCLASH:-1}"
+OPENCLASH_YAML="${OPENCLASH_YAML:-/etc/openclash/config.yaml}"
+OPENCLASH_FAKE_FILTER="${OPENCLASH_FAKE_FILTER:-/etc/openclash/custom/openclash_custom_fake_filter.list}"
+OPENCLASH_FORCE_DOH="${OPENCLASH_FORCE_DOH:-1}"
+FAKE_FILTER_DOMAIN="${FAKE_FILTER_DOMAIN:-}"
+VPN_ZONE_NAME="${VPN_ZONE_NAME:-vpn}"
+LAN_ZONE_NAME="${LAN_ZONE_NAME:-lan}"
+WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-5}"
+MAX_RESTARTS_PER_HOUR="${MAX_RESTARTS_PER_HOUR:-6}"
+PROBE_FAIL_THRESHOLD="${PROBE_FAIL_THRESHOLD:-2}"
+INSTALL_DIR="${INSTALL_DIR:-/usr/share/ovpn-kit}"
+STATE_DIR="${STATE_DIR:-/etc/ovpn-kit}"
+
+# ---------- 输出 ----------
+if [ -t 1 ]; then
+  C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_C=$'\033[36m'; C_RST=$'\033[0m'
+else
+  C_R=""; C_G=""; C_Y=""; C_C=""; C_RST=""
+fi
+say()  { printf '%s\n' "$*"; }
+ok()   { CHK_OK=$((CHK_OK+1));   printf '  %s[ OK ]%s %s\n' "$C_G" "$C_RST" "$*"; }
+warn() { CHK_WARN=$((CHK_WARN+1)); printf '  %s[WARN]%s %s\n' "$C_Y" "$C_RST" "$*"; }
+bad()  { CHK_FAIL=$((CHK_FAIL+1)); printf '  %s[FAIL]%s %s\n' "$C_R" "$C_RST" "$*"; }
+inf()  { printf '  %s[INFO]%s %s\n' "$C_C" "$C_RST" "$*"; }
+hdr()  { printf '\n%s== %s ==%s\n' "$C_C" "$*" "$C_RST"; }
+
+has() { command -v "$1" >/dev/null 2>&1; }
+ucig() { uci -q get "$1" 2>/dev/null; }
+ucis() { uci -q show "$1" 2>/dev/null; }
+
+DRY_RUN=0
+[ "$1" = "--dry-run" ] && DRY_RUN=1
+
+runcmd() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '    [dry-run] %s\n' "$*"
+    return 0
+  fi
+  "$@"
+}
+dosh() {
+  if [ "$DRY_RUN" = "1" ]; then
+    printf '    [dry-run] sh -c %s\n' "$*"
+    return 0
+  fi
+  sh -c "$*"
+}
+
+# ---------- DNS 解析（走 DoH，绕开本地 fake-ip 污染） ----------
+doh_raw() {
+  _d="$1"; _t="$2"; _raw=""
+  if has curl; then
+    _raw=$(curl -s -m 10 -H 'accept: application/dns-json' "${DOH_URL}?name=${_d}&type=${_t}" 2>/dev/null)
+    [ -z "$_raw" ] && _raw=$(curl -s -m 10 -H 'accept: application/dns-json' "${DOH_FALLBACK}?name=${_d}&type=${_t}" 2>/dev/null)
+  elif has wget; then
+    _raw=$(wget -qO- -T 10 --header='accept: application/dns-json' "${DOH_URL}?name=${_d}&type=${_t}" 2>/dev/null)
+    [ -z "$_raw" ] && _raw=$(wget -qO- -T 10 --header='accept: application/dns-json' "${DOH_FALLBACK}?name=${_d}&type=${_t}" 2>/dev/null)
+  fi
+  [ -z "$_raw" ] && return 1
+  # busybox awk: 以 " 分割后 "data":"value" 的三段依次为 data / : / value
+  printf '%s' "$_raw" | awk -F'"' '{for(i=1;i<=NF;i++) if($i=="data"){print $(i+2); exit}}'
+}
+resolve_v6() {
+  doh_raw "$1" AAAA 2>/dev/null | grep ':' | grep -v ':$' | head -n1
+}
+resolve_v4() {
+  doh_raw "$1" A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1
+}
+# 判断是否为 IP 字面量（IPv4/IPv6），域名不算
+is_ip_literal() {
+  printf '%s' "$1" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && return 0
+  printf '%s' "$1" | grep -Eq '^[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$' && return 0
+  return 1
+}
+# 本地 dnsmasq 视角的解析（用于判断是否被 fake-ip 污染）
+resolve_local() {
+  if has nslookup; then
+    nslookup "$1" 127.0.0.1 2>/dev/null | awk '/^Address: /{print $2}' | grep -v '^$' | head -n1
+  fi
+}
+
+# ---------- 配置探测 ----------
+detect_config() {
+  if [ -z "$OVPN_CONF" ]; then
+    OVPN_CONF=$(ucig "openvpn.${OVPN_UCI_SECTION}.config")
+  fi
+  if [ -z "$OVPN_CONF" ] || [ ! -f "$OVPN_CONF" ]; then
+    for c in /etc/openvpn/*.ovpn; do
+      [ -f "$c" ] && { OVPN_CONF="$c"; break; }
+    done
+  fi
+  if [ -f "$OVPN_CONF" ]; then
+    _r=$(grep -E '^[[:space:]]*remote[[:space:]]' "$OVPN_CONF" 2>/dev/null | head -n1)
+    [ -n "$_r" ] && {
+      # 用 awk 提取，避免 set -- 污染位置参数
+      _host=$(printf '%s' "$_r" | awk '{print $2}')
+      _port=$(printf '%s' "$_r" | awk '{print $3}')
+      is_ip_literal "$_host" || OVPN_DOMAIN="$_host"
+      [ -n "$_port" ] && OVPN_PORT="$_port"
+    }
+    _d=$(grep -E '^[[:space:]]*dev[[:space:]]' "$OVPN_CONF" 2>/dev/null | head -n1 | awk '{print $2}')
+    [ -n "$_d" ] && OVPN_TUN="$_d"
+    _p=$(grep -E '^[[:space:]]*proto[[:space:]]' "$OVPN_CONF" 2>/dev/null | head -n1 | awk '{print $2}')
+    [ -n "$_p" ] && CUR_PROTO="$_p"
+  fi
+  [ -z "$OVPN_PORT" ] && OVPN_PORT="1194"
+  if [ -z "$FAKE_FILTER_DOMAIN" ] && [ -n "$OVPN_DOMAIN" ]; then
+    FAKE_FILTER_DOMAIN="+.${OVPN_DOMAIN#*.}"
+  fi
+}
+
+# ---------- 诊断 ----------
+CHK_FAIL=0
+CHK_WARN=0
+CHK_OK=0
+FIX_LIST=""
+
+addfix() {
+  FIX_LIST="$FIX_LIST
+$1"
+  printf '%s\n' "    -> 将修复: $2"
+}
+
+doctor() {
+  detect_config
+  hdr "环境"
+  inf "固件: $(cat /etc/openwrt_release 2>/dev/null | grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' | tr '\n' ' ')"
+  inf "配置: ${OVPN_CONF:-<未找到>}   隧道接口: ${OVPN_TUN}   远端: ${OVPN_DOMAIN:-<无域名>}:${OVPN_PORT}"
+  inf "OVPN-KIT ${OVPN_KIT_VERSION}   配置来源: ${CONF_FILE:-<内置默认>}"
+
+  # --- 1. 程序本体 ---
+  hdr "1. OpenVPN 程序本体"
+  if [ -x /usr/sbin/openvpn ]; then
+    ok "openvpn 二进制存在 ($(ls -l /usr/sbin/openvpn 2>/dev/null | awk '{print $5}') 字节)"
+  else
+    bad "openvpn 二进制缺失 —— 固件升级后常见：LuCI 前端还在，程序被删"
+    addfix install_pkg "安装 openvpn-openssl"
+  fi
+  if [ -x /etc/init.d/openvpn ]; then
+    ok "启动脚本 /etc/init.d/openvpn 存在"
+  else
+    bad "启动脚本缺失"
+    addfix install_pkg "安装 openvpn-openssl"
+  fi
+  if has /usr/libexec/package-manager-call; then
+    inf "包管理器: package-manager-call (mwrt)"
+  elif has opkg; then
+    inf "包管理器: opkg"
+  elif has apk; then
+    inf "包管理器: apk"
+  else
+    warn "未发现已知包管理器，无法自动补装缺失组件"
+  fi
+
+  # --- 2. UCI 实例 ---
+  hdr "2. UCI 实例"
+  _en=$(ucig "openvpn.${OVPN_UCI_SECTION}.enabled")
+  if [ "$_en" = "1" ]; then
+    ok "openvpn.${OVPN_UCI_SECTION}.enabled = 1"
+  else
+    bad "openvpn.${OVPN_UCI_SECTION}.enabled = ${_en:-<未设置>}"
+    addfix enable_svc "启用 UCI 实例并开机自启"
+  fi
+  if [ -x /etc/init.d/openvpn ] && /etc/init.d/openvpn enabled 2>/dev/null; then
+    ok "已注册开机自启 (/etc/rc.d)"
+  else
+    warn "未注册开机自启，重启后 VPN 不会自动恢复"
+    addfix enable_svc "注册开机自启"
+  fi
+
+  # --- 3. 客户端配置 ---
+  hdr "3. 客户端配置"
+  if [ -n "$OVPN_CONF" ] && [ -f "$OVPN_CONF" ]; then
+    ok "配置文件存在: $OVPN_CONF"
+    _proto=$(grep -E '^[[:space:]]*proto[[:space:]]' "$OVPN_CONF" | head -n1 | awk '{print $2}')
+    _rem=$(grep -E '^[[:space:]]*remote[[:space:]]' "$OVPN_CONF" | head -n1 | awk '{print $2}')
+    inf "proto=${_proto:-<未设置>}  remote=${_rem:-<未设置>}"
+    if [ -n "$OVPN_DOMAIN" ]; then
+      V6=$(resolve_v6 "$OVPN_DOMAIN")
+      V4=$(resolve_v4 "$OVPN_DOMAIN")
+      inf "DoH 解析 $OVPN_DOMAIN -> AAAA=${V6:-无}  A=${V4:-无}"
+      LOC=$(resolve_local "$OVPN_DOMAIN")
+      inf "本地 dnsmasq 解析 -> ${LOC:-<无应答>}"
+      case "$LOC" in
+        198.18.*|198.19.*)
+          bad "本地解析被 fake-ip 污染 ($LOC)，OpenVPN 会连到不存在的地址"
+          addfix dns_override "dnsmasq 层写入真实 AAAA 直答" ;;
+        "")
+          warn "本地解析无应答"
+          addfix dns_override "dnsmasq 层写入真实 AAAA 直答" ;;
+        *)
+          if [ -n "$V6" ] && [ "$LOC" != "$V6" ]; then
+            warn "本地解析结果与真实 AAAA 不一致 ($LOC vs $V6)"
+            addfix dns_override "刷新 dnsmasq AAAA 直答"
+          else
+            ok "本地解析为真实地址 ($LOC)"
+          fi ;;
+      esac
+      # 协议族一致性
+      case "$_proto" in
+        udp6|tcp6-client|tcp6)
+          if [ -z "$V6" ]; then
+            bad "proto=$_proto 但域名没有 AAAA 记录"
+          else
+            ok "proto=$_proto 与域名 AAAA 记录一致"
+          fi ;;
+        udp|tcp-client|tcp)
+          if [ -n "$V6" ] && [ -z "$V4" ]; then
+            bad "proto=$_proto 是 IPv4，但服务端只有 IPv6 记录 —— 这就是连不上的直接原因"
+            addfix fix_proto "proto 改为 udp6"
+          else
+            ok "proto=$_proto 与域名记录匹配"
+          fi ;;
+        *)
+          bad "proto 取值异常: ${_proto:-<未设置>}";;
+      esac
+      # remote 是否写死 IP
+      if is_ip_literal "$_rem"; then
+        if [ "$OVPN_USE_HOSTNAME" = "1" ] && [ -n "$OVPN_DOMAIN" ]; then
+          warn "remote 写死了 IP ($_rem)，DDNS 换前缀后必然断"
+          addfix fix_proto "remote 改回域名并加 resolv-retry infinite"
+        else
+          inf "remote 按配置保持写死 IP ($_rem)"
+        fi
+      else
+        ok "remote 使用域名 ($_rem)，可跟随 DDNS"
+      fi
+      grep -qE '^[[:space:]]*resolv-retry[[:space:]]+infinite' "$OVPN_CONF" \
+        || { warn "缺少 resolv-retry infinite，断线后不会自动重解析域名"; addfix fix_proto "补 resolv-retry infinite"; }
+    else
+      warn "没有可用域名，无法校验 DNS 与协议族"
+    fi
+    if [ -f /etc/openvpn/vpn.auth ]; then
+      ok "凭据文件存在 (/etc/openvpn/vpn.auth)"
+    else
+      warn "未找到 /etc/openvpn/vpn.auth，认证可能失败"
+    fi
+  else
+    bad "客户端配置文件不存在，服务端无法连接"
+  fi
+
+  # --- 4. 防火墙 ---
+  hdr "4. 防火墙"
+  _vz=$(ucig "firewall.vpn.name"); [ -z "$_vz" ] && _vz=$(ucis firewall | grep -E "name='${VPN_ZONE_NAME}'" | head -n1 | cut -d= -f1 | cut -d. -f2)
+  _vdev=$(ucig "firewall.${_vz}.device")
+  _vnet=$(ucig "firewall.${_vz}.network")
+  if [ -n "$_vz" ]; then
+    ok "存在 ${VPN_ZONE_NAME} 区段 (${_vz}) device=${_vdev:-<无>} network=${_vnet:-<无>}"
+    [ -n "$_vdev" ] || [ -n "$_vnet" ] || { bad "${VPN_ZONE_NAME} 区段未绑定任何接口，不会匹配隧道流量"; addfix fw_zone "重建 ${VPN_ZONE_NAME} 区段"; }
+    _vin=$(ucig "firewall.${_vz}.input"); _vfwd=$(ucig "firewall.${_vz}.forward")
+    [ "$_vin" = "ACCEPT" ] || { warn "${VPN_ZONE_NAME} 区段 input=${_vin:-<未设置>}"; }
+    [ "$_vfwd" = "ACCEPT" ] || { warn "${VPN_ZONE_NAME} 区段 forward=${_vfwd:-<未设置>}"; }
+  else
+    bad "缺少 ${VPN_ZONE_NAME} 防火墙区段，隧道流量会被默认策略丢弃"
+    addfix fw_zone "创建 ${VPN_ZONE_NAME} 区段并放行转发"
+  fi
+  _fwd_ok=0
+  for f in $(ucis firewall | grep '=forwarding' | cut -d. -f2 | cut -d= -f1); do
+    [ "$(ucig firewall.$f.src)" = "$LAN_ZONE_NAME" ] && [ "$(ucig firewall.$f.dest)" = "$VPN_ZONE_NAME" ] && _fwd_ok=1
+  done
+  if [ "$_fwd_ok" = "1" ]; then
+    ok "转发规则 ${LAN_ZONE_NAME} -> ${VPN_ZONE_NAME} 存在"
+  else
+    bad "缺少转发规则 ${LAN_ZONE_NAME} -> ${VPN_ZONE_NAME}，内网设备无法经隧道访问家里"
+    addfix fw_zone "补 ${LAN_ZONE_NAME} -> ${VPN_ZONE_NAME} 转发"
+  fi
+  # 区段重叠检测：同一接口被多个区段纳管
+  _tun_net=""
+  for n in $(ucis network | grep '=interface' | cut -d. -f2 | cut -d= -f1); do
+    [ "$(ucig network.$n.device)" = "$OVPN_TUN" ] && _tun_net="$n"
+  done
+  if [ -n "$_tun_net" ]; then
+    _clash=""
+    for z in $(ucis firewall | grep '=zone' | cut -d. -f2 | cut -d= -f1); do
+      _zn=$(ucig firewall.$z.name); _znet=$(ucig firewall.$z.network); _zdev=$(ucig firewall.$z.device)
+      case " $_znet " in *" $_tun_net "*) [ "$_zn" != "$VPN_ZONE_NAME" ] && _clash="$_clash $_zn(network)";; esac
+      [ "$_zdev" = "$OVPN_TUN" ] && [ "$_zn" != "$VPN_ZONE_NAME" ] && _clash="$_clash $_zn(device)"
+    done
+    if [ -n "$_clash" ]; then
+      bad "接口 ${OVPN_TUN} 被多个防火墙区段同时纳管:${_clash} —— 归属不确定，策略可能互相覆盖"
+      addfix fw_dedup "从其它区段移除 ${OVPN_TUN} 归属"
+    else
+      ok "接口 ${OVPN_TUN} 只被 ${VPN_ZONE_NAME} 区段纳管"
+    fi
+  fi
+  _fwd=$(sysctl -n net.ipv4.ip_forward 2>/dev/null)
+  [ "$_fwd" = "1" ] && ok "IPv4 转发已开启" || { bad "net.ipv4.ip_forward=${_fwd:-<读取失败>}"; addfix sysctl_fwd "开启 IPv4 转发"; }
+
+  # --- 5. 代理干扰 ---
+  hdr "5. 代理与路由干扰"
+  if has nft; then
+    _n6=$(nft list ruleset 2>/dev/null | grep -c 'tproxy ip6')
+    _n4=$(nft list ruleset 2>/dev/null | grep -c 'tproxy ip to')
+    _mk=$(nft list ruleset 2>/dev/null | grep -c 'meta mark set')
+    inf "nft tproxy 规则: ip4=${_n4} ip6=${_n6}  标记规则=${_mk}"
+    if [ "$_n6" -gt 0 ]; then
+      bad "存在 IPv6 tproxy 规则，隧道流量可能被代理劫持"
+      addfix nft_bypass "为隧道远端加入 nft 直连规则"
+    else
+      ok "无 IPv6 tproxy 规则，隧道流量不经代理"
+    fi
+    _gu=$(nft list ruleset 2>/dev/null | grep -E 'meta l4proto udp meta mark set' | head -n1)
+    if [ -n "$_gu" ]; then
+      warn "存在不限 daddr 的全局 UDP tproxy 规则 —— 任何 IPv4 UDP 出口都会被接管"
+      inf "  规则: $_gu"
+    fi
+  fi
+  _r1=$(ip rule 2>/dev/null | grep -c fwmark)
+  [ "$_r1" -gt 0 ] && inf "存在 ${_r1} 条 fwmark 策略路由（代理常规做法），隧道走 IPv6 时不受影响"
+  for p in passwall passwall2 openclash; do
+    [ -x /etc/init.d/$p ] && /etc/init.d/$p enabled 2>/dev/null && inf "$p 已注册开机自启"
+  done
+
+  # --- 6. DNS 链路 ---
+  hdr "6. DNS 链路"
+  if [ "$(ucig dhcp.@dnsmasq[0].confdir)" = "$DNSSQ_CNF_DIR" ]; then
+    ok "dnsmasq confdir = $DNSSQ_CNF_DIR"
+  else
+    bad "dnsmasq 未加载 $DNSSQ_CNF_DIR，域名直答规则不会生效"
+    addfix dns_override "开启 dnsmasq confdir"
+  fi
+  if [ -f "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE" ]; then
+    ok "存在直答规则 $DNSSQ_OVERRIDE_FILE"
+    grep -q "$OVPN_DOMAIN" "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE" 2>/dev/null || \
+      { warn "直答规则里没有 $OVPN_DOMAIN"; }
+  else
+    [ -n "$OVPN_DOMAIN" ] && { bad "缺少 $DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE"; addfix dns_override "生成域名 AAAA 直答"; }
+  fi
+  if [ "$OPENCLASH" = "1" ] && [ -f "$OPENCLASH_YAML" ]; then
+    _mode=$(grep -E '^[[:space:]]*enhanced-mode:' "$OPENCLASH_YAML" | head -n1 | awk '{print $2}')
+    _v6dns=$(grep -E '^[[:space:]]*ipv6:' "$OPENCLASH_YAML" | head -n1 | awk '{print $2}')
+    inf "OpenClash 模式=${_mode:-<未知>}  dns.ipv6=${_v6dns:-<未知>}"
+    if [ "$_mode" = "fake-ip" ]; then
+      if grep -qF "$FAKE_FILTER_DOMAIN" "$OPENCLASH_FAKE_FILTER" 2>/dev/null; then
+        ok "fake-ip 过滤表已包含 $FAKE_FILTER_DOMAIN"
+      else
+        warn "fake-ip 过滤表缺少 $FAKE_FILTER_DOMAIN"
+        addfix fake_filter "写入 fake-ip 过滤条目"
+      fi
+    fi
+    if [ "$OPENCLASH_FORCE_DOH" = "1" ]; then
+      _ns=$(grep -A6 '^[[:space:]]*nameserver:' "$OPENCLASH_YAML" | grep -cE 'https://')
+      [ "$_ns" -gt 0 ] && ok "上游 nameserver 已使用 DoH (${_ns} 条)" || { warn "上游 nameserver 未使用 DoH"; addfix force_doh "切换上游为 DoH"; }
+    fi
+  fi
+
+  # --- 7. 运行时 ---
+  hdr "7. 隧道运行时"
+  if pgrep -f "[o]penvpn" >/dev/null 2>&1; then
+    ok "openvpn 进程运行中 (pid $(pgrep -f '[o]penvpn' | head -n1))"
+  else
+    bad "openvpn 进程未运行"
+    addfix restart_ovpn "启动 openvpn"
+  fi
+  if ip link show "$OVPN_TUN" >/dev/null 2>&1; then
+    ok "隧道接口 ${OVPN_TUN} 存在"
+    ip -4 addr show "$OVPN_TUN" 2>/dev/null | grep -q 'inet ' && ok "隧道已获取 IPv4 地址: $(ip -4 addr show "$OVPN_TUN" | grep 'inet ' | awk '{print $2}')" \
+      || warn "隧道接口没有 IPv4 地址"
+  else
+    bad "隧道接口 ${OVPN_TUN} 不存在"
+  fi
+  if [ -n "$HOME_PROBE" ]; then
+    if ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1; then
+      ok "到家里 ${HOME_PROBE} 连通"
+    else
+      bad "到家里 ${HOME_PROBE} 不通"
+    fi
+  fi
+  # 进程活着 != 连的是有效地址。openvpn 会跨软重启缓存已解析的 remote，
+  # DDNS 换前缀后它可能一直连着旧地址 —— 从日志反查当前实际远端。
+  _logremote=""
+  if has logread; then
+    _logremote=$(logread 2>/dev/null | grep -i 'openvpn(vpn)' | grep -oE 'link remote: \[AF_INET6\][0-9a-fA-F:]+' | tail -n1 | sed 's/.*\]//')
+  fi
+  # 日志里的地址带 :端口 后缀，比对前剥掉
+  _logremote=${_logremote%:*}
+  if [ -n "$_logremote" ] && [ -n "$OVPN_DOMAIN" ]; then
+    _realv6=$(resolve_v6 "$OVPN_DOMAIN")
+    if [ -n "$_realv6" ]; then
+      if [ "$_logremote" = "$_realv6" ]; then
+        ok "openvpn 实际连接的远端地址与当前 AAAA 一致 (${_logremote})"
+      else
+        bad "openvpn 连的是过期地址 ${_logremote}，当前 AAAA 已是 ${_realv6}"
+        addfix restart_ovpn "强杀 openvpn 让它重新解析域名（openvpn 会缓存 remote 地址）"
+      fi
+    fi
+  fi
+  # --- 8. 看门狗 ---
+  hdr "8. 自愈机制"
+  if crontab -l 2>/dev/null | grep -q 'ovpn-kit.sh watch'; then
+    ok "cron 看门狗已注册: $(crontab -l 2>/dev/null | grep 'ovpn-kit.sh watch')"
+  else
+    warn "cron 看门狗未注册，故障不会自动修复"
+    addfix install_cron "注册看门狗 cron"
+  fi
+
+  hdr "结论"
+  say "  OK=${CHK_OK}  WARN=${CHK_WARN}  FAIL=${CHK_FAIL}"
+  if [ -n "$FIX_LIST" ]; then
+    say ""
+    say "  待修项:"
+    printf '%s\n' "$FIX_LIST" | sed '/^$/d' | sed 's/^/    /'
+  fi
+  say ""
+}
+
+# ---------- 备份 / 回滚 ----------
+BACKUP_DIR=""
+backup_all() {
+  BACKUP_DIR="$STATE_DIR/backup-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$BACKUP_DIR" 2>/dev/null || return 1
+  uci export firewall > "$BACKUP_DIR/firewall.uci" 2>/dev/null
+  uci export dhcp    > "$BACKUP_DIR/dhcp.uci" 2>/dev/null
+  uci export openvpn > "$BACKUP_DIR/openvpn.uci" 2>/dev/null
+  [ -f "$OVPN_CONF" ] && cp -f "$OVPN_CONF" "$BACKUP_DIR/" 2>/dev/null
+  [ -f "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE" ] && cp -f "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE" "$BACKUP_DIR/" 2>/dev/null
+  [ -f "$OPENCLASH_FAKE_FILTER" ] && cp -f "$OPENCLASH_FAKE_FILTER" "$BACKUP_DIR/fake_filter.list" 2>/dev/null
+  [ -f "$OPENCLASH_YAML" ] && cp -f "$OPENCLASH_YAML" "$BACKUP_DIR/openclash.yaml" 2>/dev/null
+  say "备份完成: $BACKUP_DIR"
+}
+
+restore_all() {
+  [ -z "$BACKUP_DIR" ] && return 1
+  [ -f "$BACKUP_DIR/firewall.uci" ] && { uci import firewall < "$BACKUP_DIR/firewall.uci"; uci commit firewall; }
+  [ -f "$BACKUP_DIR/dhcp.uci" ]    && { uci import dhcp < "$BACKUP_DIR/dhcp.uci"; uci commit dhcp; }
+  [ -f "$BACKUP_DIR/openvpn.uci" ] && { uci import openvpn < "$BACKUP_DIR/openvpn.uci"; uci commit openvpn; }
+  [ -f "$BACKUP_DIR/$DNSSQ_OVERRIDE_FILE" ] && cp -f "$BACKUP_DIR/$DNSSQ_OVERRIDE_FILE" "$DNSSQ_CNF_DIR/" 2>/dev/null
+  [ -f "$BACKUP_DIR/fake_filter.list" ] && cp -f "$BACKUP_DIR/fake_filter.list" "$OPENCLASH_FAKE_FILTER" 2>/dev/null
+  [ -f "$BACKUP_DIR/openclash.yaml" ] && cp -f "$BACKUP_DIR/openclash.yaml" "$OPENCLASH_YAML" 2>/dev/null
+  for f in "$BACKUP_DIR"/*.ovpn; do
+    [ -f "$f" ] && cp -f "$f" "$OVPN_CONF" 2>/dev/null
+  done
+  say "已回滚到 $BACKUP_DIR"
+}
+
+# ---------- 修复动作 ----------
+install_pkg() {
+  say "  安装 openvpn-openssl ..."
+  if has /usr/libexec/package-manager-call; then
+    /usr/libexec/package-manager-call install openvpn-openssl >/dev/null 2>&1
+  elif has opkg; then
+    opkg update >/dev/null 2>&1
+    opkg install openvpn-openssl >/dev/null 2>&1
+  elif has apk; then
+    apk add --no-cache openvpn >/dev/null 2>&1
+  fi
+  if [ -x /usr/sbin/openvpn ]; then
+    ok "openvpn 安装成功"
+  else
+    bad "openvpn 安装失败"
+    return 1
+  fi
+}
+
+enable_svc() {
+  uci set "openvpn.${OVPN_UCI_SECTION}.enabled=1" 2>/dev/null
+  uci commit openvpn 2>/dev/null
+  [ -x /etc/init.d/openvpn ] && { /etc/init.d/openvpn enable 2>/dev/null; }
+  ok "服务已启用并注册开机自启"
+}
+
+fix_proto() {
+  [ -f "$OVPN_CONF" ] || return 1
+  _family="$OVPN_REMOTE_FAMILY"
+  if [ "$_family" = "auto" ]; then
+    if [ -n "$OVPN_DOMAIN" ]; then
+      V6=$(resolve_v6 "$OVPN_DOMAIN")
+      V4=$(resolve_v4 "$OVPN_DOMAIN")
+      if [ -n "$V6" ] && [ -z "$V4" ]; then _family=6
+      elif [ -n "$V4" ] && [ -z "$V6" ]; then _family=4
+      elif [ -n "$V6" ]; then _family=6
+      else _family=4
+      fi
+    else
+      _family=4
+    fi
+  fi
+  _proto_cur=$(grep -E '^[[:space:]]*proto[[:space:]]' "$OVPN_CONF" | head -n1 | awk '{print $2}')
+  if [ "$_family" = "6" ]; then
+    case "$_proto_cur" in
+      udp6) ;;
+      *) sed -i "s|^[[:space:]]*proto[[:space:]].*|proto udp6|" "$OVPN_CONF"; ok "proto -> udp6" ;;
+    esac
+  else
+    case "$_proto_cur" in
+      udp) ;;
+      *) sed -i "s|^[[:space:]]*proto[[:space:]].*|proto udp|" "$OVPN_CONF"; ok "proto -> udp" ;;
+    esac
+  fi
+  if [ "$OVPN_USE_HOSTNAME" = "1" ] && [ -n "$OVPN_DOMAIN" ]; then
+    grep -qE "^[[:space:]]*remote[[:space:]]+${OVPN_DOMAIN}[[:space:]]" "$OVPN_CONF" || {
+      sed -i "s|^[[:space:]]*remote[[:space:]].*|remote ${OVPN_DOMAIN} ${OVPN_PORT}|" "$OVPN_CONF"
+      ok "remote -> ${OVPN_DOMAIN} ${OVPN_PORT}"
+    }
+  fi
+  grep -qE '^[[:space:]]*resolv-retry[[:space:]]+infinite' "$OVPN_CONF" || {
+    grep -qE '^[[:space:]]*resolv-retry' "$OVPN_CONF" \
+      && sed -i "s|^[[:space:]]*resolv-retry[[:space:]].*|resolv-retry infinite|" "$OVPN_CONF" \
+      || printf 'resolv-retry infinite\n' >> "$OVPN_CONF"
+    ok "resolv-retry infinite"
+  }
+  grep -qE '^[[:space:]]*script-security[[:space:]]' "$OVPN_CONF" || printf 'script-security 2\n' >> "$OVPN_CONF"
+}
+
+dns_override() {
+  [ -n "$OVPN_DOMAIN" ] || return 1
+  V6=$(resolve_v6 "$OVPN_DOMAIN")
+  if [ -z "$V6" ]; then
+    warn "$OVPN_DOMAIN 暂时查不到 AAAA，跳过直答写入"
+    return 0
+  fi
+  mkdir -p "$DNSSQ_CNF_DIR" 2>/dev/null
+  [ "$(ucig dhcp.@dnsmasq[0].confdir)" != "$DNSSQ_CNF_DIR" ] && {
+    uci set "dhcp.@dnsmasq[0].confdir=$DNSSQ_CNF_DIR"
+    uci commit dhcp
+    ok "dnsmasq confdir 已启用"
+  }
+  _cur=$(grep -oE "address=/${OVPN_DOMAIN}/[0-9a-fA-F:]+" "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE" 2>/dev/null | head -n1)
+  if [ "$_cur" != "address=/${OVPN_DOMAIN}/${V6}" ]; then
+    printf 'address=/%s/%s\n' "$OVPN_DOMAIN" "$V6" > "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE"
+    ok "直答规则更新为 ${V6}"
+    # 关键：dnsmasq 的 reload(SIGHUP) 只重读配置，不清已有缓存。
+    # 这里必须 restart 才能让新地址立即生效，否则解析仍返回旧 AAAA。
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    sleep 2
+    _chk=$(resolve_local "$OVPN_DOMAIN")
+    [ "$_chk" = "$V6" ] && ok "dnsmasq 已重启并生效 (${_chk})" \
+      || warn "dnsmasq 重启后仍返回 ${_chk:-空}，可能缓存未刷新"
+  fi
+}
+
+fake_filter() {
+  [ "$OPENCLASH" = "1" ] || return 0
+  [ -f "$OPENCLASH_FAKE_FILTER" ] || return 0
+  grep -qF "$FAKE_FILTER_DOMAIN" "$OPENCLASH_FAKE_FILTER" && return 0
+  # 末尾补换行，避免与上一行注释粘连
+  _last=$(tail -n1 "$OPENCLASH_FAKE_FILTER")
+  case "$_last" in
+    '') ;;
+    *) printf '\n' >> "$OPENCLASH_FAKE_FILTER" ;;
+  esac
+  printf '%s\n' "$FAKE_FILTER_DOMAIN" >> "$OPENCLASH_FAKE_FILTER"
+  ok "fake-ip 过滤已加入 $FAKE_FILTER_DOMAIN"
+}
+
+force_doh() {
+  [ "$OPENCLASH" = "1" ] || return 0
+  [ -f "$OPENCLASH_YAML" ] || return 0
+  uci set openclash.config.enable_custom_dns="1" 2>/dev/null
+  uci commit openclash 2>/dev/null
+  # 关闭所有明文 udp 上游
+  for i in $(uci show openclash 2>/dev/null | grep '@dns_servers' | grep "=dns_servers" | cut -d. -f2 | cut -d= -f1); do
+    t=$(ucig "openclash.$i.type")
+    e=$(ucig "openclash.$i.enabled")
+    [ "$t" = "udp" ] && [ "$e" != "0" ] && uci set "openclash.$i.enabled=0" 2>/dev/null
+  done
+  uci commit openclash 2>/dev/null
+  # 确保有 DoH 上游被启用
+  _have=0
+  for i in $(uci show openclash 2>/dev/null | grep '@dns_servers' | grep "=dns_servers" | cut -d. -f2 | cut -d= -f1); do
+    t=$(ucig "openclash.$i.type"); e=$(ucig "openclash.$i.enabled")
+    case "$t" in https|tls) [ "$e" = "1" ] && _have=1 ;; esac
+  done
+  if [ "$_have" = "0" ]; then
+    uci add openclash dns_servers >/dev/null 2>&1
+    uci set "openclash.@dns_servers[-1].type=https" 2>/dev/null
+    uci set "openclash.@dns_servers[-1].ip=doh.pub/dns-query" 2>/dev/null
+    uci set "openclash.@dns_servers[-1].enabled=1" 2>/dev/null
+    uci set "openclash.@dns_servers[-1].group=nameserver" 2>/dev/null
+    uci set "openclash.@dns_servers[-1].disable_ipv6=0" 2>/dev/null
+    uci commit openclash 2>/dev/null
+    ok "已补入 DoH 上游"
+  else
+    ok "DoH 上游已启用"
+  fi
+}
+
+fw_zone() {
+  # 删除所有重名的 vpn 区段，再重建一个干净的
+  for z in $(ucis firewall | grep '=zone' | cut -d. -f2 | cut -d= -f1); do
+    [ "$(ucig firewall.$z.name)" = "$VPN_ZONE_NAME" ] && uci delete "firewall.$z" 2>/dev/null
+  done
+  # 判断：是否存在绑定隧道设备的 network 接口（如 network.vpn）
+  _tun_net=""
+  for n in $(ucis network | grep '=interface' | cut -d. -f2 | cut -d= -f1); do
+    [ "$(ucig network.$n.device)" = "$OVPN_TUN" ] && _tun_net="$n"
+  done
+  uci add firewall zone >/dev/null 2>&1
+  uci set "firewall.@zone[-1].name=$VPN_ZONE_NAME"
+  uci set "firewall.@zone[-1].input=ACCEPT"
+  uci set "firewall.@zone[-1].output=ACCEPT"
+  uci set "firewall.@zone[-1].forward=ACCEPT"
+  uci set "firewall.@zone[-1].masq=1"
+  uci set "firewall.@zone[-1].mtu_fix=1"
+  if [ -n "$_tun_net" ]; then
+    # 用 network 绑定，语义更准确（OpenWrt 推荐做法）
+    uci set "firewall.@zone[-1].network=$_tun_net"
+    ok "${VPN_ZONE_NAME} 区段绑定 network=${_tun_net}"
+  else
+    # 无对应 network 接口时退回 device 绑定
+    uci set "firewall.@zone[-1].device=$OVPN_TUN"
+    ok "${VPN_ZONE_NAME} 区段绑定 device=${OVPN_TUN}"
+  fi
+  uci commit firewall 2>/dev/null
+  # 转发
+  _found=0
+  for f in $(ucis firewall | grep '=forwarding' | cut -d. -f2 | cut -d= -f1); do
+    [ "$(ucig firewall.$f.src)" = "$LAN_ZONE_NAME" ] && [ "$(ucig firewall.$f.dest)" = "$VPN_ZONE_NAME" ] && _found=1
+  done
+  [ "$_found" = "0" ] && {
+    uci add firewall forwarding >/dev/null 2>&1
+    uci set "firewall.@forwarding[-1].src=$LAN_ZONE_NAME"
+    uci set "firewall.@forwarding[-1].dest=$VPN_ZONE_NAME"
+    uci commit firewall 2>/dev/null
+    ok "转发规则 ${LAN_ZONE_NAME} -> ${VPN_ZONE_NAME} 已补"
+  }
+  ok "${VPN_ZONE_NAME} 区段重建完成"
+}
+
+fw_dedup() {
+  # 把隧道接口/网络从非 vpn 区段里摘掉，保证归属唯一
+  _tun_net=""
+  for n in $(ucis network | grep '=interface' | cut -d. -f2 | cut -d= -f1); do
+    [ "$(ucig network.$n.device)" = "$OVPN_TUN" ] && _tun_net="$n"
+  done
+  for z in $(ucis firewall | grep '=zone' | cut -d. -f2 | cut -d= -f1); do
+    _zn=$(ucig firewall.$z.name)
+    [ "$_zn" = "$VPN_ZONE_NAME" ] && continue
+    _znet=$(ucig firewall.$z.network)
+    if [ -n "$_tun_net" ]; then
+      case " $_znet " in
+        *" $_tun_net "*)
+          # 必须用 UCI list 语法保留其余成员，否则会被压成空格分隔字符串
+          _new=$(printf '%s' "$_znet" | tr ' ' '\n' | grep -v "^$_tun_net$" | grep -v '^$' | tr '\n' ' ')
+          _new=$(printf '%s' "$_new" | sed 's/[[:space:]]*$//')
+          if [ -n "$_new" ]; then
+            uci set "firewall.$z.network=$_new" 2>/dev/null
+          else
+            uci delete "firewall.$z.network" 2>/dev/null
+          fi
+          ok "已从区段 $_zn 移除网络 $_tun_net (剩余: ${_new:-无})"
+          ;;
+      esac
+    fi
+    [ "$(ucig firewall.$z.device)" = "$OVPN_TUN" ] && {
+      uci delete "firewall.$z.device" 2>/dev/null
+      ok "已从区段 $_zn 移除设备 $OVPN_TUN"
+    }
+  done
+  uci commit firewall 2>/dev/null
+  # 自验证：确认只剩一个区段纳管
+  _n=0
+  for z in $(ucis firewall | grep '=zone' | cut -d. -f2 | cut -d= -f1); do
+    _zn=$(ucig firewall.$z.name)
+    _znet=$(ucig firewall.$z.network)
+    _zdev=$(ucig firewall.$z.device)
+    [ -n "$_tun_net" ] && case " $_znet " in *" $_tun_net "*) _n=$((_n+1));; esac
+    [ "$_zdev" = "$OVPN_TUN" ] && _n=$((_n+1))
+  done
+  [ "$_n" -le 1 ] && ok "隧道接口归属已唯一" || bad "隧道接口仍被 $_n 个区段纳管"
+}
+
+sysctl_fwd() {
+  sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+  mkdir -p /etc/sysctl.d 2>/dev/null
+  grep -q 'net.ipv4.ip_forward' /etc/sysctl.conf 2>/dev/null || printf 'net.ipv4.ip_forward=1\n' >> /etc/sysctl.conf
+  ok "IPv4 转发已开启"
+}
+
+nft_bypass() {
+  has nft || return 0
+  [ -n "$OVPN_DOMAIN" ] || return 0
+  V6=$(resolve_v6 "$OVPN_DOMAIN")
+  [ -n "$V6" ] || return 0
+  # 优先走 openclash 自带的规则文件
+  if [ -d /etc/openclash/rule_provider ]; then
+    mkdir -p /etc/openclash/rule_provider 2>/dev/null
+  fi
+  # 用独立的 fw4 include 规则
+  mkdir -p /etc/firewall.d 2>/dev/null
+  _f="/etc/firewall.d/ovpn-kit-bypass.nft"
+  if ! grep -qF "$V6" "$_f" 2>/dev/null; then
+    {
+      printf 'table inet ovpn_kit\n'
+      printf 'delete table inet ovpn_kit\n'
+      printf 'table inet ovpn_kit {\n'
+      printf '  chain prerouting {\n'
+      printf '    ip6 daddr %s accept\n' "$V6"
+      printf '  }\n'
+      printf '}\n'
+    } > "$_f"
+    ok "已写入 IPv6 直连规则 $_f"
+  fi
+}
+
+restart_ovpn() {
+  [ -x /etc/init.d/openvpn ] || return 1
+  # 关键：openvpn 会跨软重启缓存已解析的 remote 地址
+  # （日志 "Preserving recently used remote address"）。
+  # DDNS 换前缀后若不换进程，它会一直连旧地址。
+  # 因此这里 stop + 杀进程 + start，强制重新解析域名。
+  _oldpid=$(pgrep -f "[o]penvpn" | head -n1)
+  /etc/init.d/openvpn stop >/dev/null 2>&1
+  sleep 2
+  for p in $(pgrep -f "[o]penvpn"); do kill -9 "$p" 2>/dev/null; done
+  sleep 1
+  /etc/init.d/openvpn start >/dev/null 2>&1
+
+  # 等待隧道真正 up（OpenVPN 建连约 8~15 秒）
+  _i=0
+  while [ "$_i" -lt 40 ]; do
+    if ip link show "$OVPN_TUN" >/dev/null 2>&1 && ip -4 addr show "$OVPN_TUN" 2>/dev/null | grep -q 'inet '; then
+      break
+    fi
+    sleep 1
+    _i=$((_i+1))
+  done
+  # 再等路由推送完成
+  sleep 3
+  _newpid=$(pgrep -f "[o]penvpn" | head -n1)
+  if [ -z "$_newpid" ]; then
+    bad "openvpn 重启后未运行"
+    return 1
+  fi
+  if [ -n "$_oldpid" ] && [ "$_oldpid" = "$_newpid" ]; then
+    warn "openvpn PID 未变化 ($_newpid)，可能未真正重启"
+  else
+    ok "openvpn 已重启 (pid ${_oldpid:-无} -> ${_newpid})"
+  fi
+}
+
+# 等待家里网段真正可达（多次重试，覆盖隧道收敛时间）
+wait_home_reachable() {
+  _tries="${1:-5}"
+  _i=0
+  while [ "$_i" -lt "$_tries" ]; do
+    ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1 && { ok "到家里 ${HOME_PROBE} 连通"; return 0; }
+    sleep 2
+    _i=$((_i+1))
+  done
+  bad "到家里 ${HOME_PROBE} 不通（已重试 ${_tries} 次）"
+  return 1
+}
+
+install_cron() {
+  mkdir -p "$INSTALL_DIR" 2>/dev/null
+  cp -f "$SELF" "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  chmod +x "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  [ -f "$SELF_DIR/ovpn-kit.conf" ] && { mkdir -p "$STATE_DIR"; cp -f "$SELF_DIR/ovpn-kit.conf" "$STATE_DIR/ovpn-kit.conf"; }
+  _line="*/${WATCHDOG_INTERVAL} * * * * ${INSTALL_DIR}/ovpn-kit.sh watch >> /var/log/ovpn-kit.log 2>&1"
+  # 直接重写 /etc/crontabs/root，避开 crontab -l 与临时文件的管道坑
+  _crontab=/etc/crontabs/root
+  _tmp="${_crontab}.ovpnkit.$$"
+  if [ -f "$_crontab" ]; then
+    grep -v 'ovpn-kit\.sh watch' "$_crontab" > "$_tmp" 2>/dev/null
+  else
+    : > "$_tmp"
+  fi
+  printf '%s\n' "$_line" >> "$_tmp"
+  cp -f "$_tmp" "$_crontab"
+  rm -f "$_tmp"
+  /etc/init.d/cron restart >/dev/null 2>&1
+  # 自验证：确认 cron 里确实存在且路径可执行
+  if grep -q 'ovpn-kit\.sh watch' "$_crontab" && [ -x "${INSTALL_DIR}/ovpn-kit.sh" ]; then
+    ok "看门狗 cron 已注册: $_line"
+  else
+    bad "看门狗 cron 注册失败"
+    return 1
+  fi
+}
+
+# 清理早期手工部署遗留的重复看门狗（/etc/openvpn/update-remote.sh + 其 cron）。
+# 它们与 ovpn-kit 功能重叠，且用的是 dnsmasq reload（不清缓存），会互相干扰。
+cleanup_legacy() {
+  _legacy=/etc/openvpn/update-remote.sh
+  if [ -f "$_legacy" ]; then
+    rm -f "$_legacy"
+    ok "已移除遗留脚本 $_legacy"
+  fi
+  _ct=/etc/crontabs/root
+  if [ -f "$_ct" ] && grep -q 'update-remote' "$_ct" 2>/dev/null; then
+    _t="${_ct}.legacy.$$"
+    grep -v 'update-remote' "$_ct" > "$_t" 2>/dev/null
+    cp -f "$_t" "$_ct"
+    rm -f "$_t"
+    /etc/init.d/cron restart >/dev/null 2>&1
+    ok "已移除遗留 cron 条目 (update-remote)"
+  fi
+}
+
+# ---------- fix ----------
+cmd_fix() {
+  detect_config
+  say "=== OVPN-KIT fix 开始 ==="
+  backup_all
+  doctor
+
+  hdr "执行修复"
+  # 幂等修复：每一项都可重复执行
+  [ -x /usr/sbin/openvpn ] || { install_pkg || true; }
+  enable_svc
+  fix_proto
+  dns_override
+  fake_filter
+  force_doh
+  fw_zone
+  fw_dedup
+  sysctl_fwd
+  nft_bypass
+  install_cron
+  cleanup_legacy
+
+  # 重载服务
+  /etc/init.d/firewall reload >/dev/null 2>&1
+  [ "$OPENCLASH" = "1" ] && [ -f /etc/openclash/config.yaml ] && { /etc/init.d/openclash restart >/dev/null 2>&1; sleep 20; }
+  restart_ovpn || true
+
+  hdr "验收"
+  if pgrep -f "[o]penvpn" >/dev/null 2>&1; then ok "openvpn 运行中"; else bad "openvpn 未运行"; fi
+  if [ -n "$HOME_PROBE" ]; then
+    wait_home_reachable 5
+  fi
+  if [ -n "$OVPN_DOMAIN" ]; then
+    LOC=$(resolve_local "$OVPN_DOMAIN")
+    V6=$(resolve_v6 "$OVPN_DOMAIN")
+    [ -n "$LOC" ] && [ "$LOC" = "$V6" ] && ok "域名解析正确: ${LOC}" || bad "域名解析异常: 本地=${LOC:-无} 真实=${V6:-无}"
+  fi
+  # 二次巡检，确认修复项确实生效
+  hdr "复检"
+  _dedup_bad=0
+  _tun_net=""
+  for n in $(ucis network | grep '=interface' | cut -d. -f2 | cut -d= -f1); do
+    [ "$(ucig network.$n.device)" = "$OVPN_TUN" ] && _tun_net="$n"
+  done
+  for z in $(ucis firewall | grep '=zone' | cut -d. -f2 | cut -d= -f1); do
+    _zn=$(ucig firewall.$z.name); _znet=$(ucig firewall.$z.network); _zdev=$(ucig firewall.$z.device)
+    [ -n "$_tun_net" ] && case " $_znet " in *" $_tun_net "*) [ "$_zn" != "$VPN_ZONE_NAME" ] && _dedup_bad=1;; esac
+    [ "$_zdev" = "$OVPN_TUN" ] && [ "$_zn" != "$VPN_ZONE_NAME" ] && _dedup_bad=1
+  done
+  [ "$_dedup_bad" = "0" ] && ok "隧道接口归属唯一" || bad "隧道接口仍被多个区段纳管"
+  grep -q 'ovpn-kit\.sh watch' /etc/crontabs/root 2>/dev/null && ok "看门狗 cron 已注册" || bad "看门狗 cron 未注册"
+  say ""
+  say "备份位置: $BACKUP_DIR"
+  say "回滚命令: $0 rollback $BACKUP_DIR"
+  say "=== fix 结束 ==="
+}
+
+cmd_rollback() {
+  BACKUP_DIR="${1:-$(ls -1dt $STATE_DIR/backup-* 2>/dev/null | head -n1)}"
+  [ -z "$BACKUP_DIR" ] && { bad "找不到备份目录"; return 1; }
+  restore_all
+  /etc/init.d/firewall reload >/dev/null 2>&1
+  /etc/init.d/dnsmasq reload >/dev/null 2>&1
+  restart_ovpn || true
+}
+
+# ---------- 看门狗 ----------
+cmd_watch() {
+  detect_config
+  mkdir -p "$STATE_DIR" 2>/dev/null
+  _cf="$STATE_DIR/watchdog.state"
+  _now=$(date +%s)
+  _fails=0; _restarts=0; _cnt=0; _last_restart=""
+  [ -f "$_cf" ] && . "$_cf"
+
+  # 1) DDNS 变化 -> 更新直答 + 重启 dnsmasq 清缓存 + 重建隧道
+  if [ -n "$OVPN_DOMAIN" ]; then
+    V6=$(resolve_v6 "$OVPN_DOMAIN")
+    if [ -n "$V6" ]; then
+      _cur=$(grep -oE "address=/${OVPN_DOMAIN}/[0-9a-fA-F:]+" "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE" 2>/dev/null | head -n1)
+      _curv=${_cur##*/}
+      if [ -n "$_curv" ] && [ "$_curv" != "$V6" ]; then
+        say "[$(date '+%F %T')] DDNS 变化: ${_curv} -> ${V6}"
+        printf 'address=/%s/%s\n' "$OVPN_DOMAIN" "$V6" > "$DNSSQ_CNF_DIR/$DNSSQ_OVERRIDE_FILE"
+        # reload 不清 dnsmasq 缓存，必须 restart 才能让新 AAAA 立即生效
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+        sleep 2
+        _now_local=$(resolve_local "$OVPN_DOMAIN")
+        if [ "$_now_local" = "$V6" ]; then
+          say "[$(date '+%F %T')] dnsmasq 已重启，新 AAAA 已生效"
+        else
+          say "[$(date '+%F %T')] 警告: dnsmasq 仍返回 ${_now_local:-空}"
+        fi
+        _restarts=1
+      fi
+    fi
+  fi
+
+  # 2) 隧道健康：进程存在 != 隧道可用，必须同时满足三项
+  #    a) openvpn 进程在
+  #    b) 隧道接口有 IPv4 地址（说明 TAP 已建好）
+  #    c) 到家里网段实际可达（说明路由已推送、转发已通）
+  _alive=0; _ifup=0; _reach=1
+  pgrep -f "[o]penvpn" >/dev/null 2>&1 && _alive=1
+  ip -4 addr show "$OVPN_TUN" 2>/dev/null | grep -q 'inet ' && _ifup=1
+  if [ -n "$HOME_PROBE" ]; then
+    ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1 || _reach=0
+  fi
+  _healthy=1
+  [ "$_alive" = "1" ] || _healthy=0
+  [ "$_ifup" = "1" ] || _healthy=0
+  [ "$_reach" = "1" ] || _healthy=0
+
+  if [ "$_healthy" != "1" ]; then
+    _fails=$((_fails + 1))
+  else
+    _fails=0
+    # 恢复正常 -> 限流计数清零，避免"曾经坏过"导致后续长期躺平
+    _cnt=0
+  fi
+
+  if [ "$_fails" -ge "$PROBE_FAIL_THRESHOLD" ] || [ "$_restarts" = "1" ]; then
+    # 滑动窗口限流：距上次重启超过窗口则计数重置为 1
+    _cnt=1
+    if [ -n "$_last_restart" ] && [ "$_last_restart" -gt 0 ] 2>/dev/null; then
+      _win=$((_now - _last_restart))
+      [ "$_win" -lt 3600 ] && _cnt=$((_cnt + 1))
+    fi
+    if [ "$_cnt" -le "$MAX_RESTARTS_PER_HOUR" ]; then
+      if [ "$_restarts" = "1" ]; then
+        say "[$(date '+%F %T')] DDNS 已更新，重建隧道 (滑动窗口第 $_cnt 次)"
+      else
+        say "[$(date '+%F %T')] 隧道异常 (alive=$_alive ifup=$_ifup reach=$_reach fails=$_fails)，执行自愈重启 (滑动窗口第 $_cnt 次)"
+      fi
+      /etc/init.d/firewall reload >/dev/null 2>&1
+      # 用 restart_ovpn 而不是 init.d restart：确保换 PID 重新解析域名
+      restart_ovpn || true
+      _last_restart="$_now"
+      _fails=0
+      # 重启后复检：隧道建连需 8~15 秒，最多等 30 秒
+      _post_reach=1
+      _p=0
+      while [ "$_p" -lt 10 ]; do
+        if [ -n "$HOME_PROBE" ]; then
+          ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1 && { _post_reach=1; break; }
+          _post_reach=0
+        else
+          break
+        fi
+        sleep 3
+        _p=$((_p+1))
+      done
+      if [ "$_post_reach" != "1" ]; then
+        say "[$(date '+%F %T')] 重启后仍不可达，检查服务端是否在线 / IPv6 前缀是否变更"
+      else
+        say "[$(date '+%F %T')] 自愈成功，隧道已恢复连通"
+      fi
+    else
+      say "[$(date '+%F %T')] 滑动窗口内重启已达上限 ${MAX_RESTARTS_PER_HOUR} 次，暂停重启以防雪崩（窗口 1 小时，窗口过后自动恢复）"
+    fi
+  fi
+
+  cat > "$_cf" <<EOF
+_fails=${_fails}
+_last_restart=${_last_restart:-}
+_cnt=${_cnt:-0}
+EOF
+}
+
+# ---------- install / uninstall ----------
+cmd_install() {
+  detect_config
+  say "=== 安装 OVPN-KIT ==="
+  mkdir -p "$INSTALL_DIR" "$STATE_DIR" 2>/dev/null
+  cp -f "$SELF" "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  chmod +x "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  [ -f "$SELF_DIR/ovpn-kit.conf" ] && cp -f "$SELF_DIR/ovpn-kit.conf" "$STATE_DIR/ovpn-kit.conf"
+  install_cron
+  cleanup_legacy
+  say "安装完成。"
+  say "  诊断: $INSTALL_DIR/ovpn-kit.sh doctor"
+  say "  修复: $INSTALL_DIR/ovpn-kit.sh fix"
+  say "  日志: /var/log/ovpn-kit.log"
+}
+
+cmd_uninstall() {
+  say "=== 卸载 OVPN-KIT ==="
+  crontab -l 2>/dev/null | grep -v 'ovpn-kit.sh watch' > /tmp/ovpn-cron.$$
+  cat /tmp/ovpn-cron.$$ > /etc/crontabs/root 2>/dev/null
+  rm -f /tmp/ovpn-cron.$$
+  /etc/init.d/cron restart >/dev/null 2>&1
+  rm -rf "$INSTALL_DIR" 2>/dev/null
+  rm -f "$STATE_DIR/watchdog.state" 2>/dev/null
+  say "已移除 cron、脚本与状态文件。"
+  say "注：OpenVPN 本体与防火墙规则未改动，如需一并撤销用: $0 rollback <备份目录>"
+}
+
+cmd_status() {
+  detect_config
+  if pgrep -f "[o]penvpn" >/dev/null 2>&1; then ok "openvpn 运行中"; else bad "openvpn 未运行"; fi
+  ip link show "$OVPN_TUN" >/dev/null 2>&1 && ok "隧道接口 ${OVPN_TUN} 在线" || bad "隧道接口 ${OVPN_TUN} 不存在"
+  [ -n "$HOME_PROBE" ] && { ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1 && ok "家里 ${HOME_PROBE} 可达" || bad "家里 ${HOME_PROBE} 不可达"; }
+  [ -n "$OVPN_DOMAIN" ] && { inf "$OVPN_DOMAIN 本地解析: $(resolve_local "$OVPN_DOMAIN")  真实 AAAA: $(resolve_v6 "$OVPN_DOMAIN")"; }
+  crontab -l 2>/dev/null | grep -q 'ovpn-kit.sh watch' && ok "看门狗已注册" || warn "看门狗未注册"
+}
+
+# ---------- 入口 ----------
+case "${1:-doctor}" in
+  doctor)   doctor ;;
+  fix)      cmd_fix ;;
+  watch)    cmd_watch ;;
+  install)  cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  rollback) shift; cmd_rollback "$@" ;;
+  status)   cmd_status ;;
+  backup)   detect_config; backup_all ;;
+  version)  say "OVPN-KIT $OVPN_KIT_VERSION" ;;
+  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version}"; exit 1 ;;
+esac
