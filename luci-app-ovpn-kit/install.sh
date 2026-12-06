@@ -49,8 +49,9 @@ install_local() {
 
 	cp -f "$SRC/usr/share/luci/menu.d/luci-app-ovpn-kit.json" /usr/share/luci/menu.d/
 	cp -f "$SRC/usr/share/rpcd/acl.d/luci-app-ovpn-kit.json" /usr/share/rpcd/acl.d/
-	cp -f "$SRC/www/luci-static/resources/view/ovpn-kit/overview.js" \
-	      /www/luci-static/resources/view/ovpn-kit/overview.js
+	# 页面是多文件模块（overview / settings / upgrade / common），整目录拷
+	cp -f "$SRC/www/luci-static/resources/view/ovpn-kit/"*.js \
+	      /www/luci-static/resources/view/ovpn-kit/
 
 	echo "==> 2/5 配置文件"
 	if [ -f /etc/config/ovpn-kit ]; then
@@ -83,7 +84,16 @@ install_local() {
 		echo "    引擎: 不可执行，安装异常"
 		exit 1
 	fi
-	[ -f /www/luci-static/resources/view/ovpn-kit/overview.js ] && echo "    页面: 已就位"
+	_pages=""
+	for _p in overview settings upgrade common; do
+		[ -f "/www/luci-static/resources/view/ovpn-kit/$_p.js" ] && _pages="$_pages $_p"
+	done
+	if [ "$_pages" = " overview settings upgrade common" ]; then
+		echo "    页面: 4 个文件已就位"
+	else
+		echo "    页面: 缺失，实际只有 [$_pages ]，请检查打包是否完整"
+		exit 1
+	fi
 	[ -f /usr/share/rpcd/acl.d/luci-app-ovpn-kit.json ] && echo "    权限: 已就位"
 	[ -x /etc/init.d/ovpn-kit ] && echo "    守护: 已就位（常驻模式用，默认不启动）"
 

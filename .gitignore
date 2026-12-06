@@ -14,3 +14,10 @@ ovpn-kit-*.tar.gz
 # ---- 本地测试输出 ----
 doctor-test.json
 *.tmp
+# 测试桩与临时运行目录（模拟 uci、异步任务日志缓存等），绝不入库
+.fakebin/
+.fb/
+.rt/
+.testrun/
+.t/
+*.db

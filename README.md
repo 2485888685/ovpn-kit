@@ -102,6 +102,9 @@ sh /tmp/ovpn-kit.sh fix
 | `result` | 输出上一次诊断的缓存结果（JSON），用于界面首屏秒开 |
 | `watchdog on\|off\|status` | 启停 cron 看门狗，不改脚本本体 |
 | `capabilities` | 探测固件、包管理器、LuCI 世代、OpenClash 等环境能力 |
+| `probe-scan` | 从隧道路由与 ovpn 配置反推家里网关候选，逐个 ping 后返回可达列表 |
+| `config show\|get\|set` | 读写 `/etc/config/ovpn-kit`，供界面使用（绕过 LuCI 的 uci 模块差异） |
+| `update check\|install\|status\|auto` | 从 GitHub Release 检查/安装新版本，可挂每日自动更新 |
 
 **全局开关**：任意子命令后加 `--json` 输出结构化结果，加 `--dry-run` 只打印不执行。例如：
 
@@ -209,6 +212,20 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 
 命令行版本适合自己用，给别人用就需要界面。`luci-app-ovpn-kit/` 把上面这套能力做成了 LuCI 里的一个页面，装在路由器上，用浏览器就能诊断和修复，不用记命令。
 
+### 界面结构
+
+菜单「服务 → OpenVPN 自愈」下分三页，页面顶部有切换标签：
+
+| 页面 | 路径 | 内容 |
+|---|---|---|
+| 状态与诊断 | `/admin/services/ovpn-kit` | 健康度总览、分组诊断卡片、一键修复与实时日志 |
+| 设置 | `/admin/services/ovpn-kit/settings` | 看门狗开关、监控模式、巡检间隔、家里网关、仓库地址、高级项 |
+| 版本与升级 | `/admin/services/ovpn-kit/upgrade` | 当前/最新版本、检查更新、立即升级、升级日志 |
+
+配置读写不走 LuCI 的 `uci` JS 模块，而是调引擎的 `config` 子命令。原因是各固件的 `uci` 模块 API 不一致——有的版本没有 `uci.commit()`，页面里调它会抛 `TypeError: uci.commit is not a function`，设置根本存不下去。走引擎只依赖 `uci` 命令本身，跨固件版本稳定。
+
+页面代码分成 `overview.js` / `settings.js` / `upgrade.js` / `common.js` 四个文件，公共函数在 `common.js`。各页面保留了同名兜底实现，`common.js` 万一加载失败也不至于白屏。
+
 ### 安装
 
 **方式 1：从 Release 下载（最省事）**
@@ -220,15 +237,15 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 也可以在路由器上直接装：
 
 ```sh
-wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.3.2/luci-app-ovpn-kit_1.3.2-1_all.ipk'
+wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.4.0/luci-app-ovpn-kit_1.4.0-1_all.ipk'
 opkg install /tmp/okv.ipk
 ```
 
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.3.2.tar.gz
-cd luci-app-ovpn-kit-1.3.2
+tar xzf luci-app-ovpn-kit-1.4.0.tar.gz
+cd luci-app-ovpn-kit-1.4.0
 sh install.sh 192.168.1.1
 ```
 

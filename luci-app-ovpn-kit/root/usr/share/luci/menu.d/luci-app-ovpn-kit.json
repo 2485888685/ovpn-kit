@@ -9,5 +9,38 @@
 		"depends": {
 			"acl": [ "luci-app-ovpn-kit" ]
 		}
+	},
+	"admin/services/ovpn-kit/overview": {
+		"title": "状态与诊断",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "ovpn-kit/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-ovpn-kit" ]
+		}
+	},
+	"admin/services/ovpn-kit/settings": {
+		"title": "设置",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "ovpn-kit/settings"
+		},
+		"depends": {
+			"acl": [ "luci-app-ovpn-kit" ]
+		}
+	},
+	"admin/services/ovpn-kit/upgrade": {
+		"title": "版本与升级",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "ovpn-kit/upgrade"
+		},
+		"depends": {
+			"acl": [ "luci-app-ovpn-kit" ]
+		}
 	}
 }

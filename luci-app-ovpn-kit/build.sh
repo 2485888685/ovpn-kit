@@ -33,9 +33,14 @@ mkdir -p "$BUILD"
 
 echo "    1/4 收集插件文件"
 cp -R "$HERE/root/." "$BUILD/files/"
+# 页面不止一个文件（overview / settings / upgrade / common），必须整目录收，
+# 写死单个文件名会让新页面上线后 404。
 mkdir -p "$BUILD/files/www/luci-static/resources/view/ovpn-kit"
-cp -f "$HERE/htdocs/luci-static/resources/view/ovpn-kit/overview.js" \
-      "$BUILD/files/www/luci-static/resources/view/ovpn-kit/overview.js"
+cp -f "$HERE/htdocs/luci-static/resources/view/ovpn-kit/"*.js \
+      "$BUILD/files/www/luci-static/resources/view/ovpn-kit/"
+_njs=$(ls -1 "$BUILD/files/www/luci-static/resources/view/ovpn-kit/"*.js 2>/dev/null | wc -l)
+[ "$_njs" -ge 1 ] || { echo "页面文件收集失败：$BUILD/files/www/... 下没有 .js"; exit 1; }
+echo "         页面文件 $_njs 个"
 
 echo "    2/4 放入引擎脚本"
 mkdir -p "$BUILD/files/usr/share/ovpn-kit"

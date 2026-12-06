@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.3.2"
+OVPN_KIT_VERSION="1.4.0"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -67,6 +67,7 @@ if [ -f /etc/config/ovpn-kit ] && command -v uci >/dev/null 2>&1; then
   OPENCLASH=$(uci_or openclash "${OPENCLASH:-}")
   OPENCLASH_FORCE_DOH=$(uci_or force_doh "${OPENCLASH_FORCE_DOH:-}")
   FAKE_FILTER_DOMAIN=$(uci_or fake_filter_domain "${FAKE_FILTER_DOMAIN:-}")
+  UPDATE_REPO=$(uci_or update_repo "${UPDATE_REPO:-}")
 fi
 
 # ---------- 默认值 ----------
@@ -88,8 +89,9 @@ OPENCLASH_YAML="${OPENCLASH_YAML:-/etc/openclash/config.yaml}"
 OPENCLASH_FAKE_FILTER="${OPENCLASH_FAKE_FILTER:-/etc/openclash/custom/openclash_custom_fake_filter.list}"
 OPENCLASH_FORCE_DOH="${OPENCLASH_FORCE_DOH:-1}"
 FAKE_FILTER_DOMAIN="${FAKE_FILTER_DOMAIN:-}"
-# GitHub 仓库 slug（owner/repo），供 update-check 用；留空则不查询
-UPDATE_REPO="${UPDATE_REPO:-}"
+# GitHub 仓库 slug（owner/repo），供 update check 用。
+# 这是本项目的发布地址；fork 后改界面里的「仓库地址」或 uci set ovpn-kit.main.update_repo。
+UPDATE_REPO="${UPDATE_REPO:-2485888685/ovpn-kit}"
 VPN_ZONE_NAME="${VPN_ZONE_NAME:-vpn}"
 LAN_ZONE_NAME="${LAN_ZONE_NAME:-lan}"
 WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-5}"
@@ -163,18 +165,25 @@ ucig() { uci -q get "$1" 2>/dev/null; }
 ucis() { uci -q show "$1" 2>/dev/null; }
 
 DRY_RUN=0
-# 选项预处理：--json / --dry-run 可出现在任意位置
-# 注意：本脚本需要带路径参数的只有 rollback，备份目录名不含空格，故此处按空白重排是安全的
+# 选项预处理：--json / --dry-run 可出现在任意位置。
+# 重建位置参数时不能用空格拼接：config set 的值里可能带空格，
+# 按空白重排会把一个参数拆成多个（实测含换行的值会被拆断）。
+# 这里用 ASCII 0x1E（记录分隔符）作分隔，再把 IFS 临时设成它来还原。
+_SEP=$(printf '\036')
 _NARGS=""
 for _a in "$@"; do
   case "$_a" in
     --json)    OUTPUT_MODE=json ;;
     --dry-run) DRY_RUN=1 ;;
-    *)         _NARGS="$_NARGS $_a" ;;
+    *)         _NARGS="$_NARGS$_SEP$_a" ;;
   esac
 done
+_NARGS="${_NARGS#"$_SEP"}"
+_OLD_IFS="$IFS"
+IFS="$_SEP"
 # shellcheck disable=SC2086
 set -- $_NARGS
+IFS="$_OLD_IFS"
 
 runcmd() {
   if [ "$DRY_RUN" = "1" ]; then
@@ -1332,6 +1341,90 @@ cmd_capabilities() {
   fi
 }
 
+# ---------- 配置读写 ----------
+# LuCI 的 uci JS 模块在各固件上 API 不一致：有的版本没有 uci.commit()，
+# 页面里调它会抛 "uci.commit is not a function"，设置根本存不下去。
+# 界面把写配置统一交给这里，只依赖 uci 命令本身，跨版本稳定。
+CONFIG_KEYS="enabled watchdog_interval mode daemon_interval max_restarts fail_threshold home_probe openclash force_doh fake_filter_domain update_repo"
+
+_cfg_key_ok() {
+  for _ck in $CONFIG_KEYS; do [ "$_ck" = "$1" ] && return 0; done
+  return 1
+}
+
+_cfg_get() { uci -q get "ovpn-kit.main.$1" 2>/dev/null; }
+
+cmd_config() {
+  _act="${1:-show}"
+  [ $# -gt 0 ] && shift
+
+  case "$_act" in
+    show)
+      if [ "$OUTPUT_MODE" = "json" ]; then
+        _out=""
+        for _ck in $CONFIG_KEYS; do
+          _out="$_out${_out:+,}\"$_ck\":\"$(jesc "$(_cfg_get "$_ck")")\""
+        done
+        printf '{%s}\n' "$_out"
+      else
+        for _ck in $CONFIG_KEYS; do
+          printf '%-20s %s\n' "$_ck" "$(_cfg_get "$_ck")"
+        done
+      fi ;;
+    get)
+      _k="${1:-}"
+      if [ -z "$_k" ]; then say "用法: $0 config get <key>"; return 1; fi
+      if ! _cfg_key_ok "$_k"; then
+        warn "不支持的配置项: $_k"
+        inf "可用项: $CONFIG_KEYS"
+        return 1
+      fi
+      _v=$(_cfg_get "$_k")
+      if [ "$OUTPUT_MODE" = "json" ]; then
+        printf '{"%s":"%s"}\n' "$_k" "$(jesc "$_v")"
+      else
+        printf '%s\n' "$_v"
+      fi ;;
+    set)
+      if [ $# -eq 0 ]; then say "用法: $0 config set key=value ..."; return 1; fi
+      if ! command -v uci >/dev/null 2>&1; then warn "本机没有 uci 命令，无法写配置"; return 1; fi
+      _n=0; _bad=""
+      for _kv in "$@"; do
+        _k="${_kv%%=*}"
+        _v="${_kv#*=}"
+        if ! _cfg_key_ok "$_k"; then _bad="$_bad $_k"; continue; fi
+        # 值里带换行会把 /etc/config/ovpn-kit 写成多行，uci 解析后不可预期
+        case "$_v" in
+          *"
+"*) _bad="$_bad ${_k}(含换行)"; continue ;;
+        esac
+        if uci -q set "ovpn-kit.main.$_k=$_v" 2>/dev/null; then
+          _n=$((_n+1))
+        else
+          _bad="$_bad ${_k}(写入失败)"
+        fi
+      done
+      if [ "$_n" -gt 0 ]; then
+        if ! uci -q commit ovpn-kit 2>/dev/null; then
+          warn "uci commit 失败，配置未生效"
+          return 1
+        fi
+      fi
+      if [ -n "$_bad" ]; then
+        warn "以下项未写入:$_bad"
+        [ "$_n" -gt 0 ] || return 1
+      fi
+      if [ "$OUTPUT_MODE" = "json" ]; then
+        printf '{"saved":%s}\n' "$_n"
+      else
+        inf "已保存 $_n 项配置"
+      fi ;;
+    *)
+      say "用法: $0 config {show [--json]|get <key>|set key=value ...}"
+      return 1 ;;
+  esac
+}
+
 # ---------- 升级检查 ----------
 # 只查询 GitHub Release 的最新版本并给出下载地址，不下载、不安装。
 # 安装仍走 opkg，避免绕过包管理器造成文件状态不一致。
@@ -1439,11 +1532,11 @@ _update_query_web() {
 
 # 查最新 Release，填充 _u_* 全局；成功返回 0
 _update_query() {
-  _u_repo="${1:-${UPDATE_REPO:-$(uci_or update_repo "")}}"
+  _u_repo="${1:-$UPDATE_REPO}"
   _u_cur="$OVPN_KIT_VERSION"
   _u_latest=""; _u_url=""; _u_sha_url=""; _u_err=""; _u_new=0
   if [ -z "$_u_repo" ]; then
-    _u_err="未配置仓库（ovpn-kit.conf 里的 UPDATE_REPO，格式 owner/repo）"
+    _u_err="未配置仓库地址（界面「设置」里填 owner/repo，或 uci set ovpn-kit.main.update_repo）"
     return 1
   fi
   _body=$(http_get "https://api.github.com/repos/${_u_repo}/releases/latest")
@@ -1881,7 +1974,8 @@ case "${1:-doctor}" in
   daemon)   cmd_daemon ;;
   capabilities|cap) cmd_capabilities ;;
   probe-scan|probe) cmd_probe_scan ;;
+  config)   shift; cmd_config "$@" ;;
   update-check|upgrade) shift; cmd_update_check "$@" ;;
   update)   shift; cmd_update "$@" ;;
-  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities|probe-scan|update-check|update}"; exit 1 ;;
+  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities|probe-scan|config|update-check|update}"; exit 1 ;;
 esac
