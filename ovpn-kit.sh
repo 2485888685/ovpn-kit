@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.2.1"
+OVPN_KIT_VERSION="1.2.2"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -124,15 +124,16 @@ jesc() {
   printf '%s' "$1" | tr '\n\r\t' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
 }
 
-# 统一出口：文本模式打印，JSON 模式只收集不输出
+# 统一出口：文本模式打印 + 收集结构化结果；JSON 模式只收集不打印
+#
+# 两种模式都要收集。后台异步诊断（LuCI 的「重新诊断」走 run doctor）跑的是
+# 文本模式，只打印不收集的话，结果永远写不进缓存，页面就一直是「还没有诊断结果」。
 emit() {
   _lv="$1"; shift
   _tx="$*"
-  if [ "$OUTPUT_MODE" = "json" ]; then
-    JSON_GROUPS="${JSON_GROUPS}$(jesc "$JSON_CUR_GROUP")${JSON_SEP}${_lv}${JSON_SEP}$(jesc "$_tx")
+  JSON_GROUPS="${JSON_GROUPS}$(jesc "$JSON_CUR_GROUP")${JSON_SEP}${_lv}${JSON_SEP}$(jesc "$_tx")
 "
-    return 0
-  fi
+  [ "$OUTPUT_MODE" = "json" ] && return 0
   case "$_lv" in
     ok)   printf '  %s[ OK ]%s %s\n' "$C_G" "$C_RST" "$_tx" ;;
     warn) printf '  %s[WARN]%s %s\n' "$C_Y" "$C_RST" "$_tx" ;;
@@ -552,7 +553,11 @@ doctor() {
     bad "隧道接口 ${OVPN_TUN} 不存在"
   fi
   if [ -n "$HOME_PROBE" ]; then
-    if ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1; then
+    # 填成路由器自己的 lan 地址时，ping 必然通，判定会静默退化成两维
+    _self_lan=$(ucig network.lan.ipaddr)
+    if [ -n "$_self_lan" ] && [ "$HOME_PROBE" = "$_self_lan" ]; then
+      warn "「家里网关」${HOME_PROBE} 是路由器自身地址，探测恒通，健康判定会退化为「进程 + 接口」两维；请改成隧道对端内网的网关（可点「自动探测」）"
+    elif ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1; then
       ok "到家里 ${HOME_PROBE} 连通"
     elif [ "$_alive" = "1" ] && [ "$_ifup" = "1" ]; then
       # 隧道接口本身是好的，探测不通多半是内网网段换了地址
@@ -599,14 +604,13 @@ doctor() {
     printf '%s\n' "$FIX_LIST" | sed '/^$/d' | sed 's/^/    /'
   fi
   say ""
-  # --json：把整轮诊断结果输出一份给程序，同时缓存给 LuCI 首屏秒开
-  if [ "$OUTPUT_MODE" = "json" ]; then
-    mkdir -p "$RUN_DIR" 2>/dev/null
-    _res=$(json_result doctor)
-    printf '%s\n' "$_res"
-    if printf '%s\n' "$_res" > "$RUN_DIR/doctor.json.tmp" 2>/dev/null; then
-      mv -f "$RUN_DIR/doctor.json.tmp" "$RUN_DIR/doctor.json" 2>/dev/null
-    fi
+  # 缓存整轮诊断结果：文本模式和 JSON 模式都写。
+  # LuCI 首屏读的是这份缓存；后台异步诊断也靠它把结果交回页面。
+  mkdir -p "$RUN_DIR" 2>/dev/null
+  _res=$(json_result doctor)
+  [ "$OUTPUT_MODE" = "json" ] && printf '%s\n' "$_res"
+  if printf '%s\n' "$_res" > "$RUN_DIR/doctor.json.tmp" 2>/dev/null; then
+    mv -f "$RUN_DIR/doctor.json.tmp" "$RUN_DIR/doctor.json" 2>/dev/null
   fi
 }
 

@@ -225,8 +225,8 @@ opkg install /tmp/okv.ipk
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.2.1.tar.gz
-cd luci-app-ovpn-kit-1.2.1
+tar xzf luci-app-ovpn-kit-1.2.2.tar.gz
+cd luci-app-ovpn-kit-1.2.2
 sh install.sh 192.168.1.1
 ```
 

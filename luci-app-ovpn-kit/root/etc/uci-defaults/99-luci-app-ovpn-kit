@@ -42,9 +42,28 @@ if [ -n "$_cfg" ] && [ -f "$_cfg" ]; then
 	_set tun "$_dev"
 fi
 
-# 3) 家里网关：默认取 lan 口地址，绝大多数家用拓扑可直接 ping 通
+# 3) 家里网关：从 OpenVPN 推送的路由里取对端网段。
+#
+# 不能取本机 network.lan.ipaddr —— 那是路由器自己的地址，ping 永远通，
+# 健康判定会静默退化成「进程 + 接口」两维，隧道通了但转发不通也发现不了。
+# 取不到就留空，留空时引擎按两维判定并在诊断里说明，不会误判。
 _lan=$(uci -q get network.lan.ipaddr)
-_set home_probe "$_lan"
+_hp=""
+if [ -n "$_cfg" ] && [ -f "$_cfg" ]; then
+	# route 192.168.9.0 255.255.255.0 -> 192.168.9.1
+	_hp=$(awk '/^[[:space:]]*route[[:space:]]/ {print $2; exit}' "$_cfg" 2>/dev/null)
+fi
+case "$_hp" in
+	*.*.*.*)
+		_hp=$(printf '%s' "$_hp" | cut -d. -f1-3).1
+		;;
+	*)
+		_hp=""
+		;;
+esac
+if [ -n "$_hp" ] && [ "$_hp" != "$_lan" ]; then
+	_set home_probe "$_hp"
+fi
 
 # 4) OpenClash 是否存在，决定是否启用 fake-ip / DoH 处理
 if [ -d /etc/openclash ]; then
