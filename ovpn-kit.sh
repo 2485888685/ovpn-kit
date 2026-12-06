@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.2.0"
+OVPN_KIT_VERSION="1.2.1"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -31,6 +31,17 @@ if [ -z "$CONF_FILE" ]; then
   fi
 fi
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
+
+# 本机私有配置：与主配置同名的 .local 后缀文件在其之后加载，覆盖模板里的值。
+# 这样仓库里的 ovpn-kit.conf 可以只放通用默认值，真实域名 / 内网地址
+# 写在 ovpn-kit.conf.local 里且不进版本库。
+if [ -n "$CONF_FILE" ] && [ -f "${CONF_FILE}.local" ]; then
+  . "${CONF_FILE}.local"
+fi
+# 路由器上无论从哪个目录启动，/etc/ovpn-kit 下的私有配置都生效
+if [ -f /etc/ovpn-kit/ovpn-kit.conf.local ]; then
+  . /etc/ovpn-kit/ovpn-kit.conf.local
+fi
 
 # ---------- UCI 配置（LuCI 插件写入 /etc/config/ovpn-kit）----------
 # 优先级：环境变量 > UCI > ovpn-kit.conf > 内置默认
@@ -72,11 +83,13 @@ DOH_URL="${DOH_URL:-https://dns.alidns.com/resolve}"
 DOH_FALLBACK="${DOH_FALLBACK:-https://doh.pub/dns-query}"
 DNSSQ_CNF_DIR="${DNSSQ_CNF_DIR:-/etc/dnsmasq.d}"
 DNSSQ_OVERRIDE_FILE="${DNSSQ_OVERRIDE_FILE:-00-vpn-ddns.conf}"
-OPENCLASH="${OPENCLASH:-1}"
+OPENCLASH="${OPENCLASH:-0}"
 OPENCLASH_YAML="${OPENCLASH_YAML:-/etc/openclash/config.yaml}"
 OPENCLASH_FAKE_FILTER="${OPENCLASH_FAKE_FILTER:-/etc/openclash/custom/openclash_custom_fake_filter.list}"
 OPENCLASH_FORCE_DOH="${OPENCLASH_FORCE_DOH:-1}"
 FAKE_FILTER_DOMAIN="${FAKE_FILTER_DOMAIN:-}"
+# GitHub 仓库 slug（owner/repo），供 update-check 用；留空则不查询
+UPDATE_REPO="${UPDATE_REPO:-}"
 VPN_ZONE_NAME="${VPN_ZONE_NAME:-vpn}"
 LAN_ZONE_NAME="${LAN_ZONE_NAME:-lan}"
 WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-5}"
@@ -1306,6 +1319,94 @@ cmd_capabilities() {
   fi
 }
 
+# ---------- 升级检查 ----------
+# 只查询 GitHub Release 的最新版本并给出下载地址，不下载、不安装。
+# 安装仍走 opkg，避免绕过包管理器造成文件状态不一致。
+http_get() {
+  # 不加 -f：404 时也要拿到响应体，才能把 GitHub 的错误原因转述给用户
+  if has curl; then curl -sSL --max-time 12 "$1" 2>/dev/null; return; fi
+  if has uclient-fetch; then uclient-fetch -q -O - -T 12 "$1" 2>/dev/null; return; fi
+  if has wget; then wget -q -O - -T 12 "$1" 2>/dev/null; return; fi
+  return 1
+}
+
+# ver_gt A B：A 严格大于 B 时返回 0（按点分段数值比较，忽略前导 v）
+ver_gt() {
+  awk -v a="${1#v}" -v b="${2#v}" 'BEGIN{
+    na = split(a, x, "."); nb = split(b, y, ".")
+    n = (na > nb) ? na : nb
+    for (i = 1; i <= n; i++) {
+      xi = x[i] + 0; yi = y[i] + 0
+      if (xi > yi) exit 0
+      if (xi < yi) exit 1
+    }
+    exit 1
+  }'
+}
+
+cmd_update_check() {
+  detect_config
+  _repo="${1:-${UPDATE_REPO:-$(uci_or update_repo "")}}"
+  _cur="$OVPN_KIT_VERSION"
+  _latest=""
+  _url=""
+  _err=""
+
+  if [ -z "$_repo" ]; then
+    _err="未配置仓库（ovpn-kit.conf 里的 UPDATE_REPO，格式 owner/repo）"
+  else
+    _body=$(http_get "https://api.github.com/repos/${_repo}/releases/latest")
+    if [ -z "$_body" ]; then
+      _err="请求 GitHub 失败，检查网络或 DNS"
+    elif printf '%s' "$_body" | grep -q '"message"'; then
+      # 404 / 403 限流都会走到这里，把 GitHub 给的原因带出去
+      _err="$(printf '%s' "$_body" | grep -o '"message": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')"
+      _err="GitHub 返回：${_err:-未知错误}"
+    fi
+    if [ -z "$_err" ]; then
+      _latest=$(printf '%s\n' "$_body" | grep -o '"tag_name": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
+      _url=$(printf '%s\n' "$_body" | grep -o '"browser_download_url": *"[^"]*\.ipk"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
+      [ -z "$_latest" ] && _err="未能从响应里解析出版本号"
+    fi
+  fi
+
+  _hasnew=0
+  if [ -z "$_err" ] && ver_gt "$_latest" "$_cur"; then
+    _hasnew=1
+  fi
+
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    printf '{"current":"%s","latest":"%s","update_available":%s,"url":"%s","repo":"%s","error":"%s"}\n' \
+      "$(jesc "$_cur")" "$(jesc "$_latest")" "$_hasnew" "$(jesc "$_url")" "$(jesc "$_repo")" "$(jesc "$_err")"
+    return 0
+  fi
+
+  if [ -n "$_err" ]; then
+    warn "升级检查失败：$_err"
+    return 1
+  fi
+
+  inf "仓库      $_repo"
+  inf "当前版本  $_cur"
+  inf "最新发布  $_latest"
+  if [ "$_hasnew" = "1" ]; then
+    ok "有新版本可用"
+    if [ -n "$_url" ]; then
+      inf "下载地址  $_url"
+      say ""
+      say "  安装方式（路由器上执行）："
+      say "    wget -O /tmp/okv.ipk '$_url'"
+      say "    opkg install /tmp/okv.ipk"
+      say "  或在 LuCI 里上传该 ipk。"
+    else
+      warn "该 Release 未附带 .ipk 资产，到 Release 页面查看"
+      inf "https://github.com/${_repo}/releases/latest"
+    fi
+  else
+    ok "已是最新版本"
+  fi
+}
+
 # 从 crontab 摘掉看门狗条目；摘到了返回 0
 _wd_remove_cron() {
   _ct=/etc/crontabs/root
@@ -1459,5 +1560,6 @@ case "${1:-doctor}" in
   daemon)   cmd_daemon ;;
   capabilities|cap) cmd_capabilities ;;
   probe-scan|probe) cmd_probe_scan ;;
-  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities}"; exit 1 ;;
+  update-check|upgrade) shift; cmd_update_check "$@" ;;
+  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities|probe-scan|update-check}"; exit 1 ;;
 esac

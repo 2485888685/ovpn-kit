@@ -214,7 +214,7 @@ def main():
 
     # release 号：每次功能更新都要提，否则同版本重传会被 opkg
     # 判定为「已是最新」而跳过安装
-    release = os.environ.get("IPK_RELEASE", "3")
+    release = os.environ.get("IPK_RELEASE", "1")
 
     # 临时目录放系统 temp，避免污染 dist/
     work = tempfile.mkdtemp(prefix="ipk-work-")

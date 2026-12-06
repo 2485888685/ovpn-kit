@@ -58,6 +58,8 @@ remote_install() {
     cp -f "$HERE/ovpn-kit.sh" /usr/share/ovpn-kit/ovpn-kit.sh
     chmod +x /usr/share/ovpn-kit/ovpn-kit.sh
     [ -f "$HERE/ovpn-kit.conf" ] && { cp -f "$HERE/ovpn-kit.conf" /etc/ovpn-kit/ovpn-kit.conf; chmod 644 /etc/ovpn-kit/ovpn-kit.conf; }
+    # 私有配置（真实域名/内网地址）单独放，不进版本库
+    [ -f "$HERE/ovpn-kit.conf.local" ] && { cp -f "$HERE/ovpn-kit.conf.local" /etc/ovpn-kit/ovpn-kit.conf.local; chmod 600 /etc/ovpn-kit/ovpn-kit.conf.local; }
     echo "==> 安装完成"
     sh /usr/share/ovpn-kit/ovpn-kit.sh install
     sh /usr/share/ovpn-kit/ovpn-kit.sh doctor
@@ -94,6 +96,10 @@ EOF
     echo "    (-O 失败，改用默认协议重试)"
     scp $SSHOPT "$HERE/ovpn-kit.sh" "$HERE/ovpn-kit.conf" root@"$_tg":/tmp/ < /dev/null 2>&1
   fi
+  # 私有配置可选：不存在时路由器沿用上次的，不会被覆盖成空值
+  if [ -f "$HERE/ovpn-kit.conf.local" ]; then
+    scp $SSHOPT "$HERE/ovpn-kit.conf.local" root@"$_tg":/tmp/ < /dev/null 2>&1 || true
+  fi
 
   echo "==> 3/4 安装到系统"
   ssh $SSHOPT root@"$_tg" <<'EOS' < /dev/null 2>&1 | tail -20
@@ -103,6 +109,12 @@ cp -f /tmp/ovpn-kit.sh /usr/share/ovpn-kit/ovpn-kit.sh
 chmod +x /usr/share/ovpn-kit/ovpn-kit.sh
 cp -f /tmp/ovpn-kit.conf /etc/ovpn-kit/ovpn-kit.conf
 chmod 644 /etc/ovpn-kit/ovpn-kit.conf
+if [ -f /tmp/ovpn-kit.conf.local ]; then
+  cp -f /tmp/ovpn-kit.conf.local /etc/ovpn-kit/ovpn-kit.conf.local
+  chmod 600 /etc/ovpn-kit/ovpn-kit.conf.local
+  rm -f /tmp/ovpn-kit.conf.local
+fi
+rm -f /tmp/ovpn-kit.sh /tmp/ovpn-kit.conf
 echo "已安装:"
 ls -l /usr/share/ovpn-kit/ /etc/ovpn-kit/
 EOS

@@ -128,6 +128,21 @@ MAX_RESTARTS_PER_HOUR=6         # 滑动窗口内最多重启几次，防雪崩�
 OPENCLASH_FORCE_DOH=1           # 是否强制 OpenClash 上游切 DoH
 ```
 
+### 私有配置放 `ovpn-kit.conf.local`
+
+仓库里的 `ovpn-kit.conf` 只含通用默认值，**不要往里写真实域名和内网地址**（会被提交、会进入 git 历史）。
+
+真实值写在同目录的 `ovpn-kit.conf.local`，它在主配置之后加载，同名变量覆盖：
+
+```sh
+cp ovpn-kit.conf.local.example ovpn-kit.conf.local
+vi ovpn-kit.conf.local      # 填域名、内网网段、端口
+```
+
+这个文件已被 `.gitignore` 排除，`deploy.sh` 会把它一并推到路由器 `/etc/ovpn-kit/ovpn-kit.conf.local`（权限 600），引擎无论从哪个目录启动都会加载它。
+
+> 参数其实大多能自动探测：`detect_config` 每次运行都从 `/etc/openvpn/*.ovpn` 的 `remote` / `dev` 行重新推导域名、端口、接口名，所以换设备或改配置后通常不用手工同步。
+
 改完配置重启看门狗：
 
 ```sh
@@ -196,17 +211,22 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 
 ### 安装
 
-三种方式任选：
+**方式 1：从 Release 下载（最省事）**
 
-**方式 1：LuCI 网页上传（最省事）**
+到仓库的 Releases 页下载 `luci-app-ovpn-kit_<版本>_all.ipk`，然后 LuCI → 系统 → 软件包 → 上传软件包，装完刷新页面。
 
-LuCI → 系统 → 软件包 → 上传软件包，选 `luci-app-ovpn-kit_1.2.0_all.ipk`，装完刷新页面。
+也可以在路由器上直接装：
+
+```sh
+wget -O /tmp/okv.ipk '<Release 里的 ipk 直链>'
+opkg install /tmp/okv.ipk
+```
 
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.2.0.tar.gz
-cd luci-app-ovpn-kit-1.2.0
+tar xzf luci-app-ovpn-kit-1.2.1.tar.gz
+cd luci-app-ovpn-kit-1.2.1
 sh install.sh 192.168.1.1
 ```
 
@@ -219,6 +239,24 @@ sh install.sh local
 装完访问：`http://<路由器IP>/cgi-bin/luci/admin/services/ovpn-kit`
 
 菜单没出现就强制刷新一次（Ctrl+F5），或执行 `rm -f /tmp/luci-indexcache*`。
+
+### 升级
+
+先在配置里写上仓库地址（`ovpn-kit.conf` 或 `ovpn-kit.conf.local`）：
+
+```sh
+UPDATE_REPO=你的GitHub用户名/ovpn-kit
+```
+
+之后：
+
+```sh
+/usr/share/ovpn-kit/ovpn-kit.sh update-check
+```
+
+它会查 GitHub 最新 Release，比版本号，有新版本就给出 ipk 直链和安装命令。也可以直接在 LuCI 上传新 ipk。
+
+升级只替换程序文件，**不会动** `/etc/config/ovpn-kit`（界面里改的配置）和 `ovpn-kit.conf.local`（你的域名与内网地址）。
 
 ### 界面能做什么
 
@@ -272,21 +310,28 @@ sh build.sh
 
 ```
 ovpn-kit/
-├── ovpn-kit.sh            主程序（doctor/fix/watch/install/uninstall/rollback/status/run/job/result/watchdog/capabilities）
-├── ovpn-kit.conf          配置文件（独立运行用；装插件后用 /etc/config/ovpn-kit）
-├── deploy.sh              本机一键部署脚本
-└── luci-app-ovpn-kit/     LuCI 插件
-    ├── build.sh           打包：产出 dist/*.tar.gz 与 dist/*.ipk
-    ├── install.sh         安装器（local 模式 / 远端推送模式）
-    ├── Makefile           进 OpenWrt 源码树编译时用
+├── ovpn-kit.sh                 主程序（doctor/fix/watch/daemon/install/uninstall/
+│                               rollback/status/run/job/result/watchdog/capabilities/
+│                               probe-scan/update-check）
+├── ovpn-kit.conf               配置模板（只放通用默认值，不含真实域名 / 内网地址）
+├── ovpn-kit.conf.local.example 私有配置示例，复制成 ovpn-kit.conf.local 后填真实值
+├── deploy.sh                   本机一键部署脚本
+├── .github/workflows/release.yml  打 tag 自动构建并发布 ipk
+└── luci-app-ovpn-kit/          LuCI 插件
+    ├── build.sh                打包：产出 dist/*.tar.gz 与 dist/*.ipk
+    ├── install.sh              安装器（local 模式 / 远端推送模式）
+    ├── Makefile                进 OpenWrt 源码树编译时用
     ├── tools/
-    │   └── make-ipk.py    不依赖 SDK 构造 ipk
-    ├── root/              按路由器绝对路径铺开的文件
+    │   └── make-ipk.py         不依赖 SDK 构造 ipk
+    ├── root/                   按路由器绝对路径铺开的文件
     │   ├── etc/config/ovpn-kit                 UCI 默认配置
     │   ├── etc/uci-defaults/99-luci-app-ovpn-kit  首次安装自动探测参数
-    │   ├── usr/share/luci/menu.d/…            菜单入口
-    │   ├── usr/share/rpcd/acl.d/…             RPC 权限
-    │   └── usr/share/ovpn-kit/ovpn-kit.sh     引擎（构建时注入）
+    │   ├── etc/init.d/ovpn-kit                 procd 常驻守护
+    │   ├── usr/share/luci/menu.d/…             菜单入口
+    │   ├── usr/share/rpcd/acl.d/…              RPC 权限
+    │   └── usr/share/ovpn-kit/ovpn-kit.sh      引擎（构建时注入）
     └── htdocs/luci-static/resources/view/ovpn-kit/
-        └── overview.js        界面页面
+        └── overview.js         界面页面
 ```
+
+> `ovpn-kit.conf.local`、`dist/`、`*.tar.gz` 都在 `.gitignore` 里，不会进版本库。

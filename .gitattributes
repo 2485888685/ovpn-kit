@@ -1,9 +1,8 @@
-.gitattributes text eol=lf
-*.sh text eol=lf
-*.conf text eol=lf
-*.md text eol=lf
-*.js text eol=lf
-*.json text eol=lf
-*.py text eol=lf
+# 仓库内一律 LF：这个项目全是 shell / ipk 打包，CRLF 会导致脚本报错、
+# 甚至让 opkg 解析 control 字段失败（实测过）
+* text=auto eol=lf
+
 *.tar.gz binary
 *.ipk binary
+*.png binary
+*.jpg binary

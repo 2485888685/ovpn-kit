@@ -16,10 +16,15 @@ NAME=luci-app-ovpn-kit
 VERSION=$(grep -m1 '^OVPN_KIT_VERSION=' "$ENGINE_DIR/ovpn-kit.sh" | cut -d'"' -f2)
 [ -n "$VERSION" ] || { echo "无法从 ovpn-kit.sh 读取版本号"; exit 1; }
 
+# release 号：同版本代码重新发布时提一档，opkg 才会当作升级重新配置
+RELEASE=${IPK_RELEASE:-1}
+IPK_VER="${VERSION}-${RELEASE}"
+export IPK_RELEASE="$RELEASE"
+
 PY=python3
 command -v python3 >/dev/null 2>&1 || PY=python
 
-echo "==> 构建 $NAME $VERSION"
+echo "==> 构建 $NAME $IPK_VER"
 
 BUILD="$HERE/.build"
 DIST="$HERE/dist"
@@ -50,7 +55,7 @@ tar czf "$DIST/$NAME-$VERSION.tar.gz" -C "$BUILD" "$NAME-$VERSION"
 echo "    4/4 打 ipk 安装包"
 $PY "$HERE/tools/make-ipk.py" \
     "$BUILD/files" \
-    "$DIST/${NAME}_${VERSION}_all.ipk" \
+    "$DIST/${NAME}_${IPK_VER}_all.ipk" \
     "$VERSION" "$NAME" "luci-base"
 
 echo ""
@@ -60,4 +65,4 @@ echo ""
 echo "用法："
 echo "  PC 推送安装:   解压 tar.gz 后  sh install.sh <路由器IP>"
 echo "  路由器本地装:  上传后在路由器上  sh install.sh local"
-echo "  LuCI 上传安装: 系统 - 软件包 - 上传 ${NAME}_${VERSION}_all.ipk"
+echo "  LuCI 上传安装: 系统 - 软件包 - 上传 ${NAME}_${IPK_VER}_all.ipk"

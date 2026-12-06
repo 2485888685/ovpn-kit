@@ -1,0 +1,31 @@
+# ovpn-kit.conf.local - 本机私有配置示例
+#
+# 用法：复制成 ovpn-kit.conf.local 再填写。它已被 .gitignore 排除，
+# 可以安全写真实域名 / 内网地址 / 端口，不会进版本库。
+#
+# 加载顺序：ovpn-kit.conf（模板） -> ovpn-kit.conf.local（本文件） -> UCI
+# 后加载的同名变量覆盖先加载的，所以这里只写与模板不同的项即可。
+
+# ---- OpenVPN 实例 ----
+# 家里服务端的 DDNS 域名，留空则从 openvpn 配置文件自动探测
+OVPN_DOMAIN=vpn.example.com
+# 服务端端口
+OVPN_PORT=1194
+# 隧道接口名，留空则从配置文件 dev 行探测
+OVPN_TUN=tun0
+
+# ---- 家里网络（用于健康探测）----
+# 家里网关；改过内网网段后记得同步，否则看门狗会误判为隧道故障
+HOME_PROBE=192.168.1.1
+# 家里内网网段
+HOME_LAN_CIDR=192.168.1.0/24
+
+# ---- 代理 ----
+# 是否处理 OpenClash 的 fake-ip 与 DNS 上游
+OPENCLASH=0
+# 放行到 fake-ip-filter 的域名后缀，留空则用 OVPN_DOMAIN 的上级域推导
+FAKE_FILTER_DOMAIN=
+
+# ---- 升级源 ----
+# GitHub 仓库 slug（owner/repo），供 update-check 查询最新版本
+UPDATE_REPO=

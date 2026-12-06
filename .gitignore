@@ -1,8 +1,16 @@
-# 构建中间产物
+# ---- 本机私有配置（含真实域名 / 内网地址），绝不入库 ----
+ovpn-kit.conf.local
+*.local
+
+# ---- 构建产物：由 CI 打 tag 时生成并挂到 Release，不入库 ----
+dist/
+luci-app-ovpn-kit/dist/
 luci-app-ovpn-kit/.build/
 luci-app-ovpn-kit/files/
-luci-app-ovpn-kit/dist/.ipk-work/
+luci-app-ovpn-kit/tools/__pycache__/
+*.pyc
+ovpn-kit-*.tar.gz
 
-# 本地测试输出
+# ---- 本地测试输出 ----
 doctor-test.json
 *.tmp
