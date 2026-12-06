@@ -251,6 +251,10 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
         f.write(
             "#!/bin/sh\n"
             '[ -n "${IPKG_INSTROOT}" ] && exit 0\n'
+            "# 早期版本 control 脚本权限错误，会让卸载/升级卡在 126。\n"
+            "# 这里主动修一次，避免下次再撞。\n"
+            "chmod 755 /usr/lib/opkg/info/luci-app-ovpn-kit.prerm 2>/dev/null\n"
+            "chmod 755 /usr/lib/opkg/info/luci-app-ovpn-kit.postinst 2>/dev/null\n"
             "sh /etc/uci-defaults/99-luci-app-ovpn-kit 2>/dev/null || true\n"
             "rm -f /etc/uci-defaults/99-luci-app-ovpn-kit\n"
             "/etc/init.d/rpcd restart >/dev/null 2>&1 || true\n"
