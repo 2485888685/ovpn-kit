@@ -220,15 +220,15 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 也可以在路由器上直接装：
 
 ```sh
-wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.3.0/luci-app-ovpn-kit_1.3.0-1_all.ipk'
+wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.3.1/luci-app-ovpn-kit_1.3.1-1_all.ipk'
 opkg install /tmp/okv.ipk
 ```
 
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.3.0.tar.gz
-cd luci-app-ovpn-kit-1.3.0
+tar xzf luci-app-ovpn-kit-1.3.1.tar.gz
+cd luci-app-ovpn-kit-1.3.1
 sh install.sh 192.168.1.1
 ```
 
@@ -260,8 +260,31 @@ UPDATE_REPO=你的GitHub用户名/ovpn-kit
 
 1. 查最新 Release，与本地版本按点分段比较
 2. 下载 ipk 到 `/tmp`
-3. 校验：`tar tzf` 能完整读出外层结构（截断的下载在这里被挡住），再比对 Release 附带的 `SHA256SUMS.txt`
+3. 校验，两道：
+   - 结构：`tar tzf` 的**退出码**必须为 0，且能列出 `debian-binary`。只看「有没有列出 debian-binary」不够——截断的 gzip 里前几个成员照样能列出来，必须看退出码
+   - 完整性：比对 Release 附带的 `SHA256SUMS.txt`
 4. 交给 `opkg install`，完成后清掉 `/etc/config/ovpn-kit-opkg`，服务在跑就重启
+
+两道校验缺失时的行为是明确的，不会静默放行：
+
+| 情况 | 行为 |
+|---|---|
+| 有 `SHA256SUMS.txt` 且哈希一致 | 打印 `校验和 <hash> 一致`，继续安装 |
+| 有 `SHA256SUMS.txt` 但哈希不符 | 中止，提示期望值与实际值 |
+| 有 `SHA256SUMS.txt` 但本机无 `sha256sum`/`openssl` | 告警「无法核对校验和，只做了结构校验」，继续 |
+| Release 未附带 `SHA256SUMS.txt` | 告警，只做结构校验 |
+
+#### 升级失败时的诊断
+
+`update check` / `update install` 失败会先分清是「没有 HTTPS 能力」还是「网络不通」，因为这两者处置完全不同：
+
+```
+[WARN] HTTP 可通但 HTTPS 不通：curl 缺少 TLS 支持
+[WARN] 这是固件裁剪导致的，不是网络问题
+[INFO] 解决：opkg update && opkg install libustream-openssl ca-bundle
+```
+
+裁剪过的固件里 busybox 的 `wget` 常常没有 TLS，这时 HTTPS 一律失败而 HTTP 正常。装 `libustream-*` 或完整版 `curl` 即可。
 
 只查不装：
 

@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.3.0"
+OVPN_KIT_VERSION="1.3.1"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -1368,6 +1368,48 @@ http_download() {
   return 1
 }
 
+# 升级失败时区分「没有 HTTPS 能力」和「网络不通」。
+# 这两者的处置完全不同：前者要装 libustream / wget-ssl，后者查 DNS 和路由。
+# 只在失败路径调用，不给首屏增加延迟。
+_https_diagnose() {
+  _tool="none"
+  has curl && _tool="curl"
+  [ "$_tool" = "none" ] && has uclient-fetch && _tool="uclient-fetch"
+  [ "$_tool" = "none" ] && has wget && _tool="wget"
+
+  if [ "$_tool" = "none" ]; then
+    warn "本机没有 curl / uclient-fetch / wget，无法联网检查更新"
+    inf "安装其一：opkg update && opkg install curl"
+    return 1
+  fi
+
+  # 明文 HTTP 能通、HTTPS 不通 => 缺 TLS 支持，而不是网络问题
+  _plain=0; _tls=0
+  if has curl; then
+    curl -sS -o /dev/null --max-time 8 "http://github.com/" 2>/dev/null && _plain=1
+    curl -sS -o /dev/null --max-time 8 "https://github.com/" 2>/dev/null && _tls=1
+  else
+    http_get "http://github.com/" > /dev/null 2>&1 && _plain=1
+    http_get "https://github.com/" > /dev/null 2>&1 && _tls=1
+  fi
+
+  if [ "$_tls" = "1" ]; then
+    inf "HTTPS 可用（$_tool），失败原因应为 GitHub 侧或 DNS 解析"
+    return 0
+  fi
+  if [ "$_plain" = "1" ]; then
+    warn "HTTP 可通但 HTTPS 不通：$_tool 缺少 TLS 支持"
+    warn "这是固件裁剪导致的，不是网络问题"
+    inf "解决：opkg update && opkg install libustream-openssl ca-bundle"
+    inf "或装完整版 curl：opkg install curl"
+    inf "装好后重跑 update check 即可"
+    return 1
+  fi
+  warn "HTTP 与 HTTPS 都不通：检查 DNS、默认路由或上游网络"
+  inf "可先试 ping 223.5.5.5 与 nslookup github.com"
+  return 1
+}
+
 _sha256_of() {
   if has sha256sum; then sha256sum "$1" 2>/dev/null | awk '{print $1}'; return 0; fi
   if has openssl; then openssl dgst -sha256 "$1" 2>/dev/null | awk '{print $NF}'; return 0; fi
@@ -1462,6 +1504,8 @@ cmd_update_check() {
 
   if [ -n "$_u_err" ]; then
     warn "升级检查失败：$_u_err"
+    say ""
+    _https_diagnose
     return 1
   fi
 
@@ -1489,6 +1533,8 @@ cmd_update_install() {
   if ! _update_query "$@"; then
     [ "$OUTPUT_MODE" = "json" ] && printf '{"updated":false,"error":"%s"}\n' "$(jesc "$_u_err")"
     warn "升级失败：$_u_err"
+    say ""
+    _https_diagnose
     return 1
   fi
 
@@ -1509,7 +1555,9 @@ cmd_update_install() {
   _tmp="/tmp/ovpn-kit-${_u_latest}.ipk"
   inf "下载      $_u_url"
   if ! http_download "$_u_url" "$_tmp"; then
-    warn "下载失败：路由器可能不支持 HTTPS，或网络不可达"
+    warn "下载失败"
+    say ""
+    _https_diagnose
     rm -f "$_tmp"
     return 1
   fi
@@ -1519,9 +1567,13 @@ cmd_update_install() {
     return 1
   fi
 
-  # 结构校验：ipk 是 gzip(tar)，截断的下载会在这里被挡住
-  if ! tar tzf "$_tmp" 2>/dev/null | grep -q 'debian-binary'; then
-    warn "下载的文件不是完整 ipk（gzip 或 tar 结构损坏），已中止，现有安装未改动"
+  # 结构校验：ipk 是 gzip(tar)。
+  # 必须看 tar 自己的退出码：截断的 gzip 里前几个成员仍能被列出，
+  # 用 `tar tzf | grep` 会拿到 grep 的退出码，把不完整的下载放过去。
+  _members=$(tar tzf "$_tmp" 2>/dev/null)
+  _tar_rc=$?
+  if [ "$_tar_rc" != "0" ] || ! printf '%s\n' "$_members" | grep -q 'debian-binary'; then
+    warn "下载的文件不完整或不是 ipk（gzip/tar 结构损坏），已中止，现有安装未改动"
     rm -f "$_tmp"
     return 1
   fi
@@ -1532,12 +1584,18 @@ cmd_update_install() {
     _base=$(basename "$_u_url")
     _want=$(printf '%s\n' "$_sums" | awk -v n="$_base" '$2 == n || $2 == "*"n {print $1}' | head -n1)
     _got=$(_sha256_of "$_tmp")
-    if [ -n "$_want" ] && [ -n "$_got" ] && [ "$_want" != "$_got" ]; then
+    if [ -z "$_want" ]; then
+      warn "SHA256SUMS.txt 里没有 $_base，无法核对校验和"
+    elif [ -z "$_got" ]; then
+      # 固件缺 sha256sum / openssl 时不能静默当成通过
+      warn "本机没有 sha256sum 或 openssl，无法核对校验和，只做了结构校验"
+    elif [ "$_want" != "$_got" ]; then
       warn "校验和不匹配（期望 $_want 实际 $_got），已中止，现有安装未改动"
       rm -f "$_tmp"
       return 1
+    else
+      inf "校验和    $_got 一致"
     fi
-    [ -z "$_want" ] && warn "SHA256SUMS.txt 中没有 $_base，跳过校验和比对"
   else
     warn "该 Release 未附带 SHA256SUMS.txt，只做了结构校验"
   fi

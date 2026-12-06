@@ -31,3 +31,8 @@ config main 'main'
 	option force_doh '1'
 	# 放行到 fake-ip-filter 的域名后缀，留空则由 domain 推导
 	option fake_filter_domain ''
+
+	# ---- 版本与升级 ----
+	# 升级源仓库（GitHub 的 owner/repo）。如果你 fork 了自己维护，改成你的地址。
+	# 自动更新的开关状态以 crontab 为准，由页面直接调用引擎，不存这里。
+	option update_repo '2485888685/ovpn-kit'
