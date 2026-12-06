@@ -85,11 +85,11 @@ install_local() {
 		exit 1
 	fi
 	_pages=""
-	for _p in overview settings upgrade common; do
+	for _p in overview settings upgrade; do
 		[ -f "/www/luci-static/resources/view/ovpn-kit/$_p.js" ] && _pages="$_pages $_p"
 	done
-	if [ "$_pages" = " overview settings upgrade common" ]; then
-		echo "    页面: 4 个文件已就位"
+	if [ "$_pages" = " overview settings upgrade" ]; then
+		echo "    页面: 3 个文件已就位"
 	else
 		echo "    页面: 缺失，实际只有 [$_pages ]，请检查打包是否完整"
 		exit 1

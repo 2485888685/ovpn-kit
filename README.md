@@ -224,7 +224,7 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 
 配置读写不走 LuCI 的 `uci` JS 模块，而是调引擎的 `config` 子命令。原因是各固件的 `uci` 模块 API 不一致——有的版本没有 `uci.commit()`，页面里调它会抛 `TypeError: uci.commit is not a function`，设置根本存不下去。走引擎只依赖 `uci` 命令本身，跨固件版本稳定。
 
-页面代码分成 `overview.js` / `settings.js` / `upgrade.js` / `common.js` 四个文件，公共函数在 `common.js`。各页面保留了同名兜底实现，`common.js` 万一加载失败也不至于白屏。
+页面代码是 `overview.js` / `settings.js` / `upgrade.js` 三个文件，每个页面完全自包含（样式、工具函数各带一份），不做跨模块 `require`。这是刻意为之：新版 LuCI（25.x）的模块加载器要求被 `require` 的模块必须返回 `baseclass` 子类，返回普通对象的模块会直接抛 `TypeError: "xxx" factory yields invalid constructor`，整页加载失败。三个文件互不依赖，任何一个出问题都不牵连其他页面。
 
 ### 安装
 
@@ -237,15 +237,15 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 也可以在路由器上直接装：
 
 ```sh
-wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.4.0/luci-app-ovpn-kit_1.4.0-1_all.ipk'
+wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.4.1/luci-app-ovpn-kit_1.4.1-1_all.ipk'
 opkg install /tmp/okv.ipk
 ```
 
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.4.0.tar.gz
-cd luci-app-ovpn-kit-1.4.0
+tar xzf luci-app-ovpn-kit-1.4.1.tar.gz
+cd luci-app-ovpn-kit-1.4.1
 sh install.sh 192.168.1.1
 ```
 
@@ -451,7 +451,9 @@ ovpn-kit/
     │   ├── usr/share/rpcd/acl.d/…              RPC 权限
     │   └── usr/share/ovpn-kit/ovpn-kit.sh      引擎（构建时注入）
     └── htdocs/luci-static/resources/view/ovpn-kit/
-        └── overview.js         界面页面
+        ├── overview.js         状态与诊断
+        ├── settings.js         设置
+        └── upgrade.js          版本与升级
 ```
 
 > `ovpn-kit.conf.local`、`dist/`、`*.tar.gz` 都在 `.gitignore` 里，不会进版本库。

@@ -2,7 +2,6 @@
 'require view';
 'require fs';
 'require ui';
-'require view.ovpn-kit.common as okcommon';
 
 /*
  * luci-app-ovpn-kit —— OpenVPN 自愈面板（状态与诊断）
@@ -12,9 +11,10 @@
  *    因此统一走 ovpn-kit.sh run <cmd> 拿 job id，再轮询 job status / log。
  * 2. 首屏优先读缓存（result），没有缓存则自动触发一次后台诊断，避免用户干等。
  * 3. 所有 DOM 用 E() 构造，不用 innerHTML，避免 XSS 和主题样式冲突。
- * 4. 设置与升级各自独立成页（settings.js / upgrade.js），
- *    共享部分在 common.js；本文件保留同名兜底实现，
- *    万一 common 加载失败页面仍可用。
+ * 4. 设置与升级各自独立成页（settings.js / upgrade.js）。
+ *    三个页面各自内联所需的样式与工具函数，不做跨模块 require：
+ *    新版 LuCI 的加载器要求被 require 的模块必须返回 baseclass 子类，
+ *    普通对象模块会抛 "factory yields invalid constructor"。
  */
 
 var SCRIPT = '/usr/share/ovpn-kit/ovpn-kit.sh';

@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.4.0"
+OVPN_KIT_VERSION="1.4.1"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"

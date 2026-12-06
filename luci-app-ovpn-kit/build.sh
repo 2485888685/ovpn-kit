@@ -33,7 +33,7 @@ mkdir -p "$BUILD"
 
 echo "    1/4 收集插件文件"
 cp -R "$HERE/root/." "$BUILD/files/"
-# 页面不止一个文件（overview / settings / upgrade / common），必须整目录收，
+# 页面不止一个文件（overview / settings / upgrade），必须整目录收，
 # 写死单个文件名会让新页面上线后 404。
 mkdir -p "$BUILD/files/www/luci-static/resources/view/ovpn-kit"
 cp -f "$HERE/htdocs/luci-static/resources/view/ovpn-kit/"*.js \
