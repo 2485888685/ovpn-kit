@@ -105,7 +105,6 @@ return view.extend({
 				'不会动 /etc/config/ovpn-kit 和你的私有配置。'
 			]),
 			this.style(),
-			E('div', { class: 'okv-tabs' }, this.renderTabs()),
 			E('div', { id: 'okv-update' }, [ this.renderUpdate() ]),
 			E('div', { id: 'okv-progress', style: 'display:none' }),
 			E('div', { class: 'okv-foot' }, [ this.renderCapsText() ])
@@ -123,11 +122,6 @@ return view.extend({
 		var base = BASE_CSS;
 		var css = base.concat([
 			'.okv-actions{margin-top:16px}',
-			'.okv-tabs{display:flex;gap:4px;margin-bottom:16px;border-bottom:1px solid rgba(128,128,128,.25);flex-wrap:wrap}',
-			'.okv-tab{padding:8px 16px;text-decoration:none;color:inherit;opacity:.7;' +
-				'border-bottom:2px solid transparent;margin-bottom:-1px;font-size:14px}',
-			'.okv-tab:hover{opacity:1}',
-			'.okv-tab-on{opacity:1;font-weight:600;border-bottom-color:#1e88e5;color:#1e88e5}',
 			'.okv-spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(128,128,128,.35);' +
 				'border-top-color:#1e88e5;border-radius:50%;animation:okv-rot .8s linear infinite}',
 			'@keyframes okv-rot{to{transform:rotate(360deg)}}',
@@ -136,23 +130,6 @@ return view.extend({
 			'.okv-arrow{opacity:.5;margin:0 8px}'
 		]).join('\n');
 		return E('style', {}, [ css ]);
-	},
-
-	renderTabs: function() {
-		var base = 'admin/services/ovpn-kit';
-
-		function tab(path, label, active) {
-			return E('a', {
-				class: 'okv-tab' + (active ? ' okv-tab-on' : ''),
-				href: L.url(base + (path ? '/' + path : ''))
-			}, [ label ]);
-		}
-
-		return [
-			tab('', '状态与诊断', false),
-			tab('settings', '设置', false),
-			tab('upgrade', '版本与升级', true)
-		];
 	},
 
 	/* 缓存是否过期。解析不了当作新鲜，避免反复触发请求 */

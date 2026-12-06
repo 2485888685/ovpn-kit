@@ -77,7 +77,6 @@ return view.extend({
 				'任一不满足即自动重启，并跟踪 DDNS 前缀变化。'
 			]),
 			this.style(),
-			E('div', { class: 'okv-tabs' }, this.renderTabs()),
 			E('div', { class: 'cbi-section' }, [
 				E('h3', {}, [ '看门狗（自动修复）' ]),
 				this.row('启用看门狗', [
@@ -151,31 +150,9 @@ return view.extend({
 		var base = BASE_CSS;
 		var css = base.concat([
 			'.okv-actions{margin-top:18px}',
-			'.okv-tabs{display:flex;gap:4px;margin-bottom:16px;border-bottom:1px solid rgba(128,128,128,.25);flex-wrap:wrap}',
-			'.okv-tab{padding:8px 16px;text-decoration:none;color:inherit;opacity:.7;' +
-				'border-bottom:2px solid transparent;margin-bottom:-1px;font-size:14px}',
-			'.okv-tab:hover{opacity:1}',
-			'.okv-tab-on{opacity:1;font-weight:600;border-bottom-color:#1e88e5;color:#1e88e5}',
 			'.cbi-value-description{display:block;margin-top:4px;font-size:12px;opacity:.7;line-height:1.6;max-width:640px}'
 		]).join('\n');
 		return E('style', {}, [ css ]);
-	},
-
-	renderTabs: function() {
-		var base = 'admin/services/ovpn-kit';
-
-		function tab(path, label, active) {
-			return E('a', {
-				class: 'okv-tab' + (active ? ' okv-tab-on' : ''),
-				href: L.url(base + (path ? '/' + path : ''))
-			}, [ label ]);
-		}
-
-		return [
-			tab('', '状态与诊断', false),
-			tab('settings', '设置', true),
-			tab('upgrade', '版本与升级', false)
-		];
 	},
 
 	row: function(title, children) {

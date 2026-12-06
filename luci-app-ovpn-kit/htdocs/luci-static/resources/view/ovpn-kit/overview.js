@@ -134,7 +134,6 @@ return view.extend({
 				'诊断并修复 OpenWrt 上 OpenVPN 客户端的连接故障。所有修改前自动备份，可回滚。'
 			]),
 			this.style(),
-			E('div', { class: 'okv-tabs' }, this.renderTabs()),
 			E('div', { id: 'okv-ver-banner' }, [ this.renderVersionBanner() ]),
 			E('div', { id: 'okv-status' }, [ this.renderStatus() ]),
 			E('div', { id: 'okv-progress', style: 'display:none' }),
@@ -156,25 +155,6 @@ return view.extend({
 	 * 三个页面之间跳转。LuCI 的路由是整页加载，
 	 * 这里用普通链接而不是模拟 tab 切换，避免和主题的路由逻辑打架。
 	 */
-	renderTabs: function() {
-		var base = 'admin/services/ovpn-kit';
-		var self = this;
-
-		function tab(path, label, active) {
-			var url = L.url(base + (path ? '/' + path : ''));
-			return E('a', {
-				class: 'okv-tab' + (active ? ' okv-tab-on' : ''),
-				href: url
-			}, [ label ]);
-		}
-
-		return [
-			tab('', '状态与诊断', true),
-			tab('settings', '设置', false),
-			tab('upgrade', '版本与升级', false)
-		];
-	},
-
 	/*
 	 * 版本提示：总览页只做「有新版本」的入口，具体操作在升级页。
 	 */
@@ -242,11 +222,6 @@ return view.extend({
 			'.okv-vbanner-text{font-size:14px;line-height:1.5}',
 			'.okv-vbanner .btn{margin-left:0}',
 			'.okv-vbanner-text+.btn{margin-left:auto}',
-			'.okv-tabs{display:flex;gap:4px;margin-bottom:16px;border-bottom:1px solid rgba(128,128,128,.25);flex-wrap:wrap}',
-			'.okv-tab{padding:8px 16px;text-decoration:none;color:inherit;opacity:.7;' +
-				'border-bottom:2px solid transparent;margin-bottom:-1px;font-size:14px}',
-			'.okv-tab:hover{opacity:1}',
-			'.okv-tab-on{opacity:1;font-weight:600;border-bottom-color:#1e88e5;color:#1e88e5}',
 			'.okv-foot{margin-top:18px;font-size:11px;opacity:.6;line-height:1.6;word-break:break-all}'
 		].join('\n');
 
