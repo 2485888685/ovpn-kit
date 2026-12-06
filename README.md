@@ -244,10 +244,13 @@ sh install.sh local
 
 ### 升级
 
-先在配置里写上仓库地址（`ovpn-kit.conf` 或 `ovpn-kit.conf.local`）：
+> **从 1.2.x 及更早版本升级，必须先手动装一次。** `update` 子命令是 1.3.0 才加的，旧版本里没有这个命令，无法用它升级自己。手动装到 1.3.0 或更高之后，后续升级就能一条命令完成。
+
+先在配置里写上仓库地址（界面「版本与升级」区域可直接改，或 `/etc/config/ovpn-kit` 的 `update_repo`）：
 
 ```sh
-UPDATE_REPO=你的GitHub用户名/ovpn-kit
+uci set ovpn-kit.main.update_repo='你的GitHub用户名/ovpn-kit'
+uci commit ovpn-kit
 ```
 
 #### 一条命令升级
