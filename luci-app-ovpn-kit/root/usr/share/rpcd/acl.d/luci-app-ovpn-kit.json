@@ -1,0 +1,21 @@
+{
+	"luci-app-ovpn-kit": {
+		"description": "OpenVPN 自愈工具：诊断、修复、看门狗",
+		"read": {
+			"uci": [ "ovpn-kit" ],
+			"file": {
+				"/usr/share/ovpn-kit/ovpn-kit.sh": [ "exec" ],
+				"/var/run/ovpn-kit/*": [ "read", "list", "stat" ],
+				"/etc/ovpn-kit/*": [ "read", "list", "stat" ]
+			}
+		},
+		"write": {
+			"uci": [ "ovpn-kit" ],
+			"file": {
+				"/usr/share/ovpn-kit/ovpn-kit.sh": [ "exec" ],
+				"/var/run/ovpn-kit/*": [ "read", "write" ],
+				"/etc/ovpn-kit/*": [ "read", "write" ]
+			}
+		}
+	}
+}

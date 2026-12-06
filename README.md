@@ -97,6 +97,18 @@ sh /tmp/ovpn-kit.sh fix
 | `status` | 快速状态摘要 |
 | `backup` | 手工备份 |
 | `version` | 版本号 |
+| `run <cmd>` | 后台执行 doctor/fix/status，立刻返回任务 ID（供 LuCI 等 RPC 前端调用） |
+| `job status\|log <id>` | 查询后台任务状态与日志 |
+| `result` | 输出上一次诊断的缓存结果（JSON），用于界面首屏秒开 |
+| `watchdog on\|off\|status` | 启停 cron 看门狗，不改脚本本体 |
+| `capabilities` | 探测固件、包管理器、LuCI 世代、OpenClash 等环境能力 |
+
+**全局开关**：任意子命令后加 `--json` 输出结构化结果，加 `--dry-run` 只打印不执行。例如：
+
+```sh
+ovpn-kit.sh doctor --json      # 机器可读，供界面渲染
+ovpn-kit.sh fix --dry-run      # 看看会改什么，不真改
+```
 
 ---
 
@@ -174,11 +186,88 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 
 ---
 
-## 八、文件清单
+## 八、LuCI 插件（图形界面）
+
+命令行版本适合自己用，给别人用就需要界面。`luci-app-ovpn-kit/` 把上面这套能力做成了 LuCI 里的一个页面，装在路由器上，用浏览器就能诊断和修复，不用记命令。
+
+### 安装
+
+三种方式任选：
+
+**方式 1：LuCI 网页上传（最省事）**
+
+LuCI → 系统 → 软件包 → 上传软件包，选 `luci-app-ovpn-kit_1.2.0_all.ipk`，装完刷新页面。
+
+**方式 2：从 PC 推送**
+
+```sh
+tar xzf luci-app-ovpn-kit-1.2.0.tar.gz
+cd luci-app-ovpn-kit-1.2.0
+sh install.sh 192.168.1.1
+```
+
+**方式 3：已经在路由器上**
+
+```sh
+sh install.sh local
+```
+
+装完访问：`http://<路由器IP>/cgi-bin/luci/admin/services/ovpn-kit`
+
+菜单没出现就强制刷新一次（Ctrl+F5），或执行 `rm -f /tmp/luci-indexcache*`。
+
+### 界面能做什么
+
+- **健康度总览**：一眼看出正常 / 注意 / 故障，带 OK/WARN/FAIL 计数和环境信息
+- **分组诊断结果**：8 大类检查逐条列出，每条标注等级
+- **一键修复**：二次确认后异步执行，日志实时滚动，不会卡住页面
+- **看门狗开关**：勾选即注册 cron，改间隔立即生效，不用碰命令行
+
+### 关键设计
+
+**为什么要有 `run` / `job` 这套异步机制**：`fix` 最坏要跑 60 秒以上（等隧道建连、等 OpenClash 重启），而 LuCI 的 `fs.exec` 走 rpcd，长任务会被超时掐断。所以界面点按钮后只是启动一个后台任务拿到 ID，再每 1.2 秒轮询日志，直到状态文件出现 `done:`。
+
+**为什么页面能秒开**：`doctor` 要跑 20~30 秒（DoH 查询 + ping 探测），所以每次诊断结果会缓存到 `/var/run/ovpn-kit/doctor.json`。页面首屏直接读缓存，没有缓存时才自动触发一次后台诊断。
+
+**配置为什么放在 UCI**：`/etc/config/ovpn-kit`，这样 LuCI 能直接读写，也让配置在固件升级后能被 `conffiles` 保护。引擎优先读 UCI，没有才回退到 `ovpn-kit.conf`，所以脚本单独扔上去一样能跑。
+
+### 兼容性说明
+
+- 页面按 **LuCI 现代 JS 视图**写（OpenWrt 19.07.4+ 支持，22.03+ 是唯一形式）
+- 安装包 `Architecture: all`，纯文件包，不挑 CPU 架构，不需要 OpenWrt SDK 编译
+- 依赖 `luci-base`；`rpcd` 必须支持 `file.exec`（21.02+ 默认可用）
+- 24.10 及以前用 opkg 装 `.ipk`；25.12 起转向 apk，需要另出 `.apk`
+
+### 从源码重新打包
+
+```sh
+cd luci-app-ovpn-kit
+sh build.sh
+```
+
+产物在 `dist/`：一个是 `tar.gz`（解压即用的绿色包），一个是 `.ipk`（LuCI 上传安装）。ipk 由 `tools/make-ipk.py` 直接构造 ar 归档，不依赖 buildroot。
+
+---
+
+## 九、文件清单
 
 ```
 ovpn-kit/
-├── ovpn-kit.sh      主程序（doctor/fix/watch/install/uninstall/rollback/status）
-├── ovpn-kit.conf    配置文件
-└── deploy.sh        本机一键部署脚本
+├── ovpn-kit.sh            主程序（doctor/fix/watch/install/uninstall/rollback/status/run/job/result/watchdog/capabilities）
+├── ovpn-kit.conf          配置文件（独立运行用；装插件后用 /etc/config/ovpn-kit）
+├── deploy.sh              本机一键部署脚本
+└── luci-app-ovpn-kit/     LuCI 插件
+    ├── build.sh           打包：产出 dist/*.tar.gz 与 dist/*.ipk
+    ├── install.sh         安装器（local 模式 / 远端推送模式）
+    ├── Makefile           进 OpenWrt 源码树编译时用
+    ├── tools/
+    │   └── make-ipk.py    不依赖 SDK 构造 ipk
+    ├── root/              按路由器绝对路径铺开的文件
+    │   ├── etc/config/ovpn-kit                 UCI 默认配置
+    │   ├── etc/uci-defaults/99-luci-app-ovpn-kit  首次安装自动探测参数
+    │   ├── usr/share/luci/menu.d/…            菜单入口
+    │   ├── usr/share/rpcd/acl.d/…             RPC 权限
+    │   └── usr/share/ovpn-kit/ovpn-kit.sh     引擎（构建时注入）
+    └── htdocs/luci-static/resources/view/ovpn-kit/
+        └── overview.js        界面页面
 ```

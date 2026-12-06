@@ -1,0 +1,13 @@
+{
+	"admin/services/ovpn-kit": {
+		"title": "OpenVPN 自愈",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "ovpn-kit/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-ovpn-kit" ]
+		}
+	}
+}

@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.1.0"
+OVPN_KIT_VERSION="1.2.0"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -31,6 +31,30 @@ if [ -z "$CONF_FILE" ]; then
   fi
 fi
 [ -f "$CONF_FILE" ] && . "$CONF_FILE"
+
+# ---------- UCI 配置（LuCI 插件写入 /etc/config/ovpn-kit）----------
+# 优先级：环境变量 > UCI > ovpn-kit.conf > 内置默认
+# 这样 LuCI 里改的配置能生效，同时脚本不装插件也能独立跑
+ucfg() { uci -q get "ovpn-kit.main.$1" 2>/dev/null; }
+uci_or() {
+  _uo_v=$(ucfg "$1")
+  if [ -n "$_uo_v" ]; then printf '%s' "$_uo_v"; else printf '%s' "$2"; fi
+}
+if [ -f /etc/config/ovpn-kit ] && command -v uci >/dev/null 2>&1; then
+  OVPN_DOMAIN=$(uci_or domain "${OVPN_DOMAIN:-}")
+  OVPN_PORT=$(uci_or port "${OVPN_PORT:-}")
+  OVPN_TUN=$(uci_or tun "${OVPN_TUN:-}")
+  OVPN_UCI_SECTION=$(uci_or section "${OVPN_UCI_SECTION:-}")
+  OVPN_USE_HOSTNAME=$(uci_or use_hostname "${OVPN_USE_HOSTNAME:-}")
+  OVPN_REMOTE_FAMILY=$(uci_or remote_family "${OVPN_REMOTE_FAMILY:-}")
+  HOME_PROBE=$(uci_or home_probe "${HOME_PROBE:-}")
+  WATCHDOG_INTERVAL=$(uci_or watchdog_interval "${WATCHDOG_INTERVAL:-}")
+  MAX_RESTARTS_PER_HOUR=$(uci_or max_restarts "${MAX_RESTARTS_PER_HOUR:-}")
+  PROBE_FAIL_THRESHOLD=$(uci_or fail_threshold "${PROBE_FAIL_THRESHOLD:-}")
+  OPENCLASH=$(uci_or openclash "${OPENCLASH:-}")
+  OPENCLASH_FORCE_DOH=$(uci_or force_doh "${OPENCLASH_FORCE_DOH:-}")
+  FAKE_FILTER_DOMAIN=$(uci_or fake_filter_domain "${FAKE_FILTER_DOMAIN:-}")
+fi
 
 # ---------- 默认值 ----------
 OVPN_UCI_SECTION="${OVPN_UCI_SECTION:-vpn}"
@@ -58,26 +82,80 @@ MAX_RESTARTS_PER_HOUR="${MAX_RESTARTS_PER_HOUR:-6}"
 PROBE_FAIL_THRESHOLD="${PROBE_FAIL_THRESHOLD:-2}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/share/ovpn-kit}"
 STATE_DIR="${STATE_DIR:-/etc/ovpn-kit}"
+# 运行时目录（tmpfs）：异步任务日志、诊断结果缓存
+RUN_DIR="${RUN_DIR:-/var/run/ovpn-kit}"
 
 # ---------- 输出 ----------
+# OUTPUT_MODE: text = 人读文本（默认）；json = 结构化输出，供 LuCI / 其它程序消费
+OUTPUT_MODE=text
+# 结构化收集：每行 "分组<US>等级<US>文本"，US = 0x1F，正常文本里不会出现
+JSON_SEP=$(printf '\037')
+JSON_GROUPS=""
+JSON_CUR_GROUP=""
+JSON_ENV=""
+FIX_JSON=""
+
 if [ -t 1 ]; then
   C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_C=$'\033[36m'; C_RST=$'\033[0m'
 else
   C_R=""; C_G=""; C_Y=""; C_C=""; C_RST=""
 fi
-say()  { printf '%s\n' "$*"; }
-ok()   { CHK_OK=$((CHK_OK+1));   printf '  %s[ OK ]%s %s\n' "$C_G" "$C_RST" "$*"; }
-warn() { CHK_WARN=$((CHK_WARN+1)); printf '  %s[WARN]%s %s\n' "$C_Y" "$C_RST" "$*"; }
-bad()  { CHK_FAIL=$((CHK_FAIL+1)); printf '  %s[FAIL]%s %s\n' "$C_R" "$C_RST" "$*"; }
-inf()  { printf '  %s[INFO]%s %s\n' "$C_C" "$C_RST" "$*"; }
-hdr()  { printf '\n%s== %s ==%s\n' "$C_C" "$*" "$C_RST"; }
+
+# 把任意字符串转成 JSON 值内容：压平换行/制表符，转义反斜杠与双引号
+jesc() {
+  printf '%s' "$1" | tr '\n\r\t' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# 统一出口：文本模式打印，JSON 模式只收集不输出
+emit() {
+  _lv="$1"; shift
+  _tx="$*"
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    JSON_GROUPS="${JSON_GROUPS}$(jesc "$JSON_CUR_GROUP")${JSON_SEP}${_lv}${JSON_SEP}$(jesc "$_tx")
+"
+    return 0
+  fi
+  case "$_lv" in
+    ok)   printf '  %s[ OK ]%s %s\n' "$C_G" "$C_RST" "$_tx" ;;
+    warn) printf '  %s[WARN]%s %s\n' "$C_Y" "$C_RST" "$_tx" ;;
+    fail) printf '  %s[FAIL]%s %s\n' "$C_R" "$C_RST" "$_tx" ;;
+    *)    printf '  %s[INFO]%s %s\n' "$C_C" "$C_RST" "$_tx" ;;
+  esac
+}
+
+say()  { [ "$OUTPUT_MODE" = "json" ] && return 0; printf '%s\n' "$*"; }
+ok()   { CHK_OK=$((CHK_OK+1));   emit ok "$@"; }
+warn() { CHK_WARN=$((CHK_WARN+1)); emit warn "$@"; }
+bad()  { CHK_FAIL=$((CHK_FAIL+1)); emit fail "$@"; }
+inf()  { emit info "$@"; }
+hdr()  {
+  JSON_CUR_GROUP="$*"
+  # 记录分组顺序：某些分组在当前环境下可能一条检查都没有，前端仍要按序显示
+  case "$JSON_GROUP_ORDER" in
+    *"|$*|"*) ;;
+    *) JSON_GROUP_ORDER="${JSON_GROUP_ORDER}$*|" ;;
+  esac
+  [ "$OUTPUT_MODE" = "json" ] && return 0
+  printf '\n%s== %s ==%s\n' "$C_C" "$*" "$C_RST"
+}
 
 has() { command -v "$1" >/dev/null 2>&1; }
 ucig() { uci -q get "$1" 2>/dev/null; }
 ucis() { uci -q show "$1" 2>/dev/null; }
 
 DRY_RUN=0
-[ "$1" = "--dry-run" ] && DRY_RUN=1
+# 选项预处理：--json / --dry-run 可出现在任意位置
+# 注意：本脚本需要带路径参数的只有 rollback，备份目录名不含空格，故此处按空白重排是安全的
+_NARGS=""
+for _a in "$@"; do
+  case "$_a" in
+    --json)    OUTPUT_MODE=json ;;
+    --dry-run) DRY_RUN=1 ;;
+    *)         _NARGS="$_NARGS $_a" ;;
+  esac
+done
+# shellcheck disable=SC2086
+set -- $_NARGS
 
 runcmd() {
   if [ "$DRY_RUN" = "1" ]; then
@@ -166,11 +244,52 @@ FIX_LIST=""
 addfix() {
   FIX_LIST="$FIX_LIST
 $1"
+  FIX_JSON="${FIX_JSON}$(jesc "$1")${JSON_SEP}$(jesc "$2")
+"
+  [ "$OUTPUT_MODE" = "json" ] && return 0
   printf '%s\n' "    -> 将修复: $2"
+}
+
+# 把收集到的条目拼成 JSON 对象数组（扁平，前端按 g 字段聚合成分组）
+json_items() {
+  [ -z "$JSON_GROUPS" ] && return 0
+  _first=1
+  printf '%s' "$JSON_GROUPS" | while IFS= read -r _jl; do
+    [ -z "$_jl" ] && continue
+    _jg=${_jl%%"$JSON_SEP"*}; _jr=${_jl#*"$JSON_SEP"}
+    _jlvl=${_jr%%"$JSON_SEP"*}; _jt=${_jr#*"$JSON_SEP"}
+    _sep=","
+    if [ "$_first" = "1" ]; then _sep=""; _first=0; fi
+    printf '%s{"g":"%s","l":"%s","t":"%s"}' "$_sep" "$_jg" "$_jlvl" "$_jt"
+  done
+}
+
+json_fixes() {
+  [ -z "$FIX_JSON" ] && return 0
+  _ffirst=1
+  printf '%s' "$FIX_JSON" | while IFS= read -r _fl; do
+    [ -z "$_fl" ] && continue
+    _fid=${_fl%%"$JSON_SEP"*}; _fd=${_fl#*"$JSON_SEP"}
+    _sep=","
+    if [ "$_ffirst" = "1" ]; then _sep=""; _ffirst=0; fi
+    printf '%s{"id":"%s","desc":"%s"}' "$_sep" "$_fid" "$_fd"
+  done
+}
+
+# 组装最终 JSON
+json_result() {
+  _jr_at=$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null)
+  _jr_groups=$(printf '%s' "$JSON_GROUP_ORDER" | sed 's/|$//')
+  printf '{"version":"%s","generated_at":"%s","mode":"%s","env":{%s},"summary":{"ok":%s,"warn":%s,"fail":%s},"groups":"%s","items":[%s],"fixes":[%s]}\n' \
+    "$OVPN_KIT_VERSION" "$_jr_at" "$1" "$JSON_ENV" \
+    "$CHK_OK" "$CHK_WARN" "$CHK_FAIL" "$_jr_groups" \
+    "$(json_items)" "$(json_fixes)"
 }
 
 doctor() {
   detect_config
+  _fw=$(cat /etc/openwrt_release 2>/dev/null | grep -E '^DISTRIB_DESCRIPTION' | cut -d= -f2 | tr -d "'")
+  JSON_ENV="\"firmware\":\"$(jesc "$_fw")\",\"conf\":\"$(jesc "${OVPN_CONF:-}")\",\"tun\":\"$(jesc "$OVPN_TUN")\",\"remote\":\"$(jesc "${OVPN_DOMAIN:-}")\",\"port\":\"$(jesc "${OVPN_PORT:-}")\",\"section\":\"$(jesc "$OVPN_UCI_SECTION")\""
   hdr "环境"
   inf "固件: $(cat /etc/openwrt_release 2>/dev/null | grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' | tr '\n' ' ')"
   inf "配置: ${OVPN_CONF:-<未找到>}   隧道接口: ${OVPN_TUN}   远端: ${OVPN_DOMAIN:-<无域名>}:${OVPN_PORT}"
@@ -418,7 +537,7 @@ doctor() {
   # DDNS 换前缀后它可能一直连着旧地址 —— 从日志反查当前实际远端。
   _logremote=""
   if has logread; then
-    _logremote=$(logread 2>/dev/null | grep -i 'openvpn(vpn)' | grep -oE 'link remote: \[AF_INET6\][0-9a-fA-F:]+' | tail -n1 | sed 's/.*\]//')
+    _logremote=$(logread 2>/dev/null | grep -i "openvpn(${OVPN_UCI_SECTION})" | grep -oE 'link remote: \[AF_INET6\][0-9a-fA-F:]+' | tail -n1 | sed 's/.*\]//')
   fi
   # 日志里的地址带 :端口 后缀，比对前剥掉
   _logremote=${_logremote%:*}
@@ -444,12 +563,21 @@ doctor() {
 
   hdr "结论"
   say "  OK=${CHK_OK}  WARN=${CHK_WARN}  FAIL=${CHK_FAIL}"
-  if [ -n "$FIX_LIST" ]; then
+  if [ -n "$FIX_LIST" ] && [ "$OUTPUT_MODE" != "json" ]; then
     say ""
     say "  待修项:"
     printf '%s\n' "$FIX_LIST" | sed '/^$/d' | sed 's/^/    /'
   fi
   say ""
+  # --json：把整轮诊断结果输出一份给程序，同时缓存给 LuCI 首屏秒开
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    mkdir -p "$RUN_DIR" 2>/dev/null
+    _res=$(json_result doctor)
+    printf '%s\n' "$_res"
+    if printf '%s\n' "$_res" > "$RUN_DIR/doctor.json.tmp" 2>/dev/null; then
+      mv -f "$RUN_DIR/doctor.json.tmp" "$RUN_DIR/doctor.json" 2>/dev/null
+    fi
+  fi
 }
 
 # ---------- 备份 / 回滚 ----------
@@ -792,7 +920,11 @@ wait_home_reachable() {
 
 install_cron() {
   mkdir -p "$INSTALL_DIR" 2>/dev/null
-  cp -f "$SELF" "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  # 已经在安装目录里运行时不要自我复制：部分 cp 实现会先截断目标，
+  # 源和目标同一个文件时会把脚本清空。
+  if [ "$SELF" != "$INSTALL_DIR/ovpn-kit.sh" ]; then
+    cp -f "$SELF" "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  fi
   chmod +x "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
   [ -f "$SELF_DIR/ovpn-kit.conf" ] && { mkdir -p "$STATE_DIR"; cp -f "$SELF_DIR/ovpn-kit.conf" "$STATE_DIR/ovpn-kit.conf"; }
   _line="*/${WATCHDOG_INTERVAL} * * * * ${INSTALL_DIR}/ovpn-kit.sh watch >> /var/log/ovpn-kit.log 2>&1"
@@ -860,7 +992,7 @@ cmd_fix() {
 
   # 重载服务
   /etc/init.d/firewall reload >/dev/null 2>&1
-  [ "$OPENCLASH" = "1" ] && [ -f /etc/openclash/config.yaml ] && { /etc/init.d/openclash restart >/dev/null 2>&1; sleep 20; }
+  [ "$OPENCLASH" = "1" ] && [ -f "$OPENCLASH_YAML" ] && { /etc/init.d/openclash restart >/dev/null 2>&1; sleep 20; }
   restart_ovpn || true
 
   hdr "验收"
@@ -1010,7 +1142,9 @@ cmd_install() {
   detect_config
   say "=== 安装 OVPN-KIT ==="
   mkdir -p "$INSTALL_DIR" "$STATE_DIR" 2>/dev/null
-  cp -f "$SELF" "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  if [ "$SELF" != "$INSTALL_DIR/ovpn-kit.sh" ]; then
+    cp -f "$SELF" "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
+  fi
   chmod +x "$INSTALL_DIR/ovpn-kit.sh" 2>/dev/null
   [ -f "$SELF_DIR/ovpn-kit.conf" ] && cp -f "$SELF_DIR/ovpn-kit.conf" "$STATE_DIR/ovpn-kit.conf"
   install_cron
@@ -1035,11 +1169,128 @@ cmd_uninstall() {
 
 cmd_status() {
   detect_config
+  JSON_ENV="\"tun\":\"$(jesc "$OVPN_TUN")\",\"remote\":\"$(jesc "${OVPN_DOMAIN:-}")\",\"port\":\"$(jesc "${OVPN_PORT:-}")\""
   if pgrep -f "[o]penvpn" >/dev/null 2>&1; then ok "openvpn 运行中"; else bad "openvpn 未运行"; fi
   ip link show "$OVPN_TUN" >/dev/null 2>&1 && ok "隧道接口 ${OVPN_TUN} 在线" || bad "隧道接口 ${OVPN_TUN} 不存在"
   [ -n "$HOME_PROBE" ] && { ping -c 2 -W 3 "$HOME_PROBE" >/dev/null 2>&1 && ok "家里 ${HOME_PROBE} 可达" || bad "家里 ${HOME_PROBE} 不可达"; }
   [ -n "$OVPN_DOMAIN" ] && { inf "$OVPN_DOMAIN 本地解析: $(resolve_local "$OVPN_DOMAIN")  真实 AAAA: $(resolve_v6 "$OVPN_DOMAIN")"; }
   crontab -l 2>/dev/null | grep -q 'ovpn-kit.sh watch' && ok "看门狗已注册" || warn "看门狗未注册"
+  [ "$OUTPUT_MODE" = "json" ] && json_result status
+}
+
+# ---------- 异步任务（供 LuCI 等 RPC 前端调用）----------
+# LuCI 的 fs.exec 走 rpcd，长任务会被 RPC 超时掐断。
+# 这里把耗时操作丢后台，调用方立刻拿到 job id，之后轮询 job status / log。
+cmd_run() {
+  case "${1:-}" in
+    doctor|fix|status) ;;
+    *) say "不支持的异步命令: ${1:-}（仅 doctor|fix|status）"; return 1 ;;
+  esac
+  mkdir -p "$RUN_DIR" 2>/dev/null || { say "无法创建 $RUN_DIR"; return 1; }
+  _id="$(date +%s)$$"
+  _log="$RUN_DIR/$_id.log"
+  _st="$RUN_DIR/$_id.status"
+  _cmd="$*"
+  printf 'running\n' > "$_st"
+  # stdin/stdout/stderr 全部脱离 RPC 管道，否则 rpcd 会一直等到后台进程结束才返回
+  nohup sh -c "sh '$SELF' $_cmd > '$_log' 2>&1; echo done:\$? > '$_st'" >/dev/null 2>&1 < /dev/null &
+  # 清理两小时前的旧任务，避免 tmpfs 被日志占满
+  find "$RUN_DIR" -name '*.log' -mmin +120 -delete 2>/dev/null
+  find "$RUN_DIR" -name '*.status' -mmin +120 -delete 2>/dev/null
+  printf '%s\n' "$_id"
+}
+
+cmd_job() {
+  _act="${1:-}"; _id="${2:-}"
+  if [ -z "$_act" ] || [ -z "$_id" ]; then say "用法: $0 job status|log <id>"; return 1; fi
+  # id 只允许数字，杜绝路径穿越
+  case "$_id" in
+    *[!0-9]*) say "非法任务 id"; return 1 ;;
+  esac
+  case "$_act" in
+    status)
+      _s=$(cat "$RUN_DIR/$_id.status" 2>/dev/null)
+      printf '%s\n' "${_s:-unknown}" ;;
+    log)
+      cat "$RUN_DIR/$_id.log" 2>/dev/null ;;
+    *)
+      say "未知操作: $_act"; return 1 ;;
+  esac
+}
+
+# 上一次 doctor 的缓存结果，LuCI 首屏用它秒开，不用等 30 秒重跑
+cmd_result() {
+  if [ -f "$RUN_DIR/doctor.json" ]; then
+    cat "$RUN_DIR/doctor.json"
+  else
+    printf '{"version":"%s","mode":"doctor","items":[],"fixes":[],"summary":{"ok":0,"warn":0,"fail":0},"cached":false}\n' "$OVPN_KIT_VERSION"
+  fi
+}
+
+# 能力探测：插件据此决定哪些功能要隐藏或降级，也是"分享给别人"时的自检入口
+cmd_capabilities() {
+  detect_config
+  _pkgmgr="none"
+  if [ -x /usr/libexec/package-manager-call ]; then _pkgmgr="mwrt"
+  elif has opkg; then _pkgmgr="opkg"
+  elif has apk; then _pkgmgr="apk"
+  fi
+  _luci="none"; _luci_desc="未检测到 LuCI"
+  if [ -d /www/luci-static/resources ]; then
+    _luci="js"; _luci_desc="现代 LuCI（JS 视图）"
+  elif [ -d /usr/lib/lua/luci ]; then
+    _luci="lua"; _luci_desc="旧版 LuCI（Lua）"
+  fi
+  _oc=0; [ -d /etc/openclash ] && _oc=1
+  _fw4=0; has nft && [ -d /etc/firewall.d ] && _fw4=1
+  _rel="unknown"
+  [ -f /etc/openwrt_release ] && _rel=$(grep -E '^DISTRIB_DESCRIPTION' /etc/openwrt_release 2>/dev/null | cut -d= -f2 | tr -d "'")
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    printf '{"version":"%s","firmware":"%s","pkgmgr":"%s","luci":"%s","luci_desc":"%s","openclash":%s,"firewall4":%s,"has_nft":%s,"has_uci":%s,"has_curl":%s,"has_wget":%s,"has_logread":%s,"uci_section":"%s","tun":"%s"}\n' \
+      "$OVPN_KIT_VERSION" "$(jesc "$_rel")" "$_pkgmgr" "$_luci" "$(jesc "$_luci_desc")" \
+      "$_oc" "$_fw4" \
+      "$(has nft && echo 1 || echo 0)" "$(has uci && echo 1 || echo 0)" \
+      "$(has curl && echo 1 || echo 0)" "$(has wget && echo 1 || echo 0)" "$(has logread && echo 1 || echo 0)" \
+      "$(jesc "$OVPN_UCI_SECTION")" "$(jesc "$OVPN_TUN")"
+  else
+    say "OVPN-KIT      $OVPN_KIT_VERSION"
+    say "固件          ${_rel:-unknown}"
+    say "包管理器      $_pkgmgr"
+    say "LuCI          $_luci（$_luci_desc）"
+    if [ "$_oc" = "1" ]; then say "OpenClash     已安装"; else say "OpenClash     未安装"; fi
+    say "防火墙        fw4=$_fw4"
+    say "UCI 段名      $OVPN_UCI_SECTION"
+    say "隧道接口      $OVPN_TUN"
+  fi
+}
+
+# 看门狗启停：LuCI 里的开关调它，比 uninstall 安全（不动脚本本体）
+cmd_watchdog() {
+  _ct=/etc/crontabs/root
+  case "${1:-}" in
+    on)
+      install_cron ;;
+    off)
+      if [ -f "$_ct" ] && grep -q 'ovpn-kit\.sh watch' "$_ct" 2>/dev/null; then
+        _t="${_ct}.wd.$$"
+        grep -v 'ovpn-kit\.sh watch' "$_ct" > "$_t" 2>/dev/null
+        cp -f "$_t" "$_ct"
+        rm -f "$_t"
+        /etc/init.d/cron restart >/dev/null 2>&1
+        ok "看门狗已停止"
+      else
+        inf "看门狗本来就没在运行"
+      fi ;;
+    status)
+      if crontab -l 2>/dev/null | grep -q 'ovpn-kit\.sh watch'; then
+        ok "看门狗运行中"
+      else
+        warn "看门狗未运行"
+      fi ;;
+    *)
+      say "用法: $0 watchdog on|off|status"; return 1 ;;
+  esac
+  [ "$OUTPUT_MODE" = "json" ] && json_result watchdog
 }
 
 # ---------- 入口 ----------
@@ -1052,6 +1303,11 @@ case "${1:-doctor}" in
   rollback) shift; cmd_rollback "$@" ;;
   status)   cmd_status ;;
   backup)   detect_config; backup_all ;;
-  version)  say "OVPN-KIT $OVPN_KIT_VERSION" ;;
-  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version}"; exit 1 ;;
+  version)  printf 'OVPN-KIT %s\n' "$OVPN_KIT_VERSION" ;;
+  run)      shift; cmd_run "$@" ;;
+  job)      shift; cmd_job "$@" ;;
+  result)   cmd_result ;;
+  watchdog) shift; cmd_watchdog "$@" ;;
+  capabilities|cap) cmd_capabilities ;;
+  *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities}"; exit 1 ;;
 esac
