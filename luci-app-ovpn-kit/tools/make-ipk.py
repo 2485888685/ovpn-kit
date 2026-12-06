@@ -13,8 +13,10 @@ ipk 本质是 ar 归档，内含：
 import gzip
 import io
 import os
+import shutil
 import sys
 import tarfile
+import tempfile
 import time
 
 EXEC_SUFFIX = (".sh", "/postinst", "/prerm", "ovpn-kit.sh")
@@ -72,7 +74,8 @@ def main():
 
     src, out_path, version, pkg_name, depends = sys.argv[1:6]
 
-    work = os.path.join(os.path.dirname(out_path), ".ipk-work")
+    # 临时目录放在系统 temp，避免污染 dist/
+    work = tempfile.mkdtemp(prefix="ipk-work-")
     ctrl_dir = os.path.join(work, "control")
     os.makedirs(ctrl_dir, exist_ok=True)
 
@@ -134,6 +137,8 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
 
     with open(out_path, "wb") as f:
         f.write(blob)
+
+    shutil.rmtree(work, ignore_errors=True)
 
     print(f"  已生成 {os.path.basename(out_path)}  ({len(blob) / 1024:.1f} KB, 归档内 {size_kb} KB)")
 

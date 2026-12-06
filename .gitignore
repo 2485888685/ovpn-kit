@@ -1,6 +1,7 @@
 # 构建中间产物
 luci-app-ovpn-kit/.build/
 luci-app-ovpn-kit/files/
+luci-app-ovpn-kit/dist/.ipk-work/
 
 # 本地测试输出
 doctor-test.json
