@@ -29,39 +29,76 @@ import tarfile
 import tempfile
 import time
 
-EXEC_SUFFIX = (".sh", "/postinst", "/prerm", "ovpn-kit.sh")
+EXEC_SUFFIX = (".sh", "/postinst", "/prerm")
+TEXT_EXT = (".sh", ".js", ".json", ".conf", ".md", ".txt", ".py", ".lua", ".css", ".html")
+TEXT_NAMES = ("control", "postinst", "prerm", "conffiles")
 
 
-def norm(info: tarfile.TarInfo) -> tarfile.TarInfo:
-    """统一归档内文件属主与权限，避免 Windows 上打包丢失可执行位。"""
+def _is_text(name: str) -> bool:
+    base = os.path.basename(name)
+    if base in TEXT_NAMES:
+        return True
+    return os.path.splitext(base)[1].lower() in TEXT_EXT
+
+
+def _exec_mode(name: str) -> int:
+    base = os.path.basename(name)
+    if base.endswith(EXEC_SUFFIX) or "/init.d/" in name:
+        # init.d 下的服务脚本文件名不带 .sh，必须单独放行，否则 procd 拉不起来
+        return 0o755
+    return 0o644
+
+
+def _add_path(tf, fs_path: str, arcname: str) -> None:
+    """逐文件写入 tar：自己控制内容与权限，不用 tf.add。"""
+    if os.path.isdir(fs_path):
+        info = tarfile.TarInfo(arcname + "/")
+        info.type = tarfile.DIRTYPE
+        info.mode = 0o755
+        info.uid = 0
+        info.gid = 0
+        info.uname = "root"
+        info.gname = "root"
+        info.mtime = int(time.time())
+        tf.addfile(info)
+
+        for child in sorted(os.listdir(fs_path)):
+            _add_path(tf, os.path.join(fs_path, child), arcname + "/" + child)
+        return
+
+    with open(fs_path, "rb") as f:
+        data = f.read()
+
+    # Windows 工作区可能带 CRLF。control 里一旦出现 \r，
+    # opkg 解析出的 Architecture 就是 "all\r"，判定架构不兼容；
+    # shell 脚本带 \r 则 shebang 失效，装上也无法执行。
+    if _is_text(fs_path):
+        data = data.replace(b"\r\n", b"\n")
+
+    info = tarfile.TarInfo(arcname)
+    info.size = len(data)
+    info.mode = _exec_mode(fs_path)
     info.uid = 0
     info.gid = 0
     info.uname = "root"
     info.gname = "root"
-
-    if info.isdir():
-        info.mode = 0o755
-    elif info.name.endswith(EXEC_SUFFIX) or "/init.d/" in info.name:
-        # init.d 下的服务脚本文件名不带 .sh，必须单独放行，否则 procd 拉不起来
-        info.mode = 0o755
-    else:
-        info.mode = 0o644
-    return info
+    info.mtime = int(time.time())
+    tf.addfile(info, io.BytesIO(data))
 
 
 def tar_gz(src_dir: str) -> bytes:
     """
     把一个目录打成 ./ 开头的 tar.gz。
 
-    必须用 USTAR 格式：Python 默认的 PAX 会为每个成员额外写一个
-    @PaxHeader（typeflag 'x'），opkg 的 tar 解析器不认，直接报
-    "get_header_tar: Unknown typeflag: 0x78"。
+    两个必须点：
+    1. USTAR 格式 —— Python 默认的 PAX 会为每个成员额外写一个 @PaxHeader
+       （typeflag 'x'），opkg 报 "get_header_tar: Unknown typeflag: 0x78"
+    2. 逐文件写入而非 tf.add —— 行尾规范化和权限控制都在这里做
     """
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
         for name in sorted(os.listdir(src_dir)):
-            path = os.path.join(src_dir, name)
-            tf.add(path, arcname="./" + name, recursive=True, filter=norm)
+            _add_path(tf, os.path.join(src_dir, name), "./" + name)
     return buf.getvalue()
 
 
@@ -96,6 +133,23 @@ def assert_clean(label: str, tar_gz_bytes: bytes) -> None:
         for b in bad[:5]:
             print(f"    - {b}")
         sys.exit(1)
+
+
+def assert_no_cr(label: str, tar_gz_bytes: bytes) -> None:
+    """
+    构建期自检：文本文件不得含 CRLF。
+    control 里出现 \\r 会让 opkg 解析出 "all\\r"，判定架构不兼容；
+    脚本带 \\r 则 shebang 失效，装上也无法执行。
+    """
+    tf = tarfile.open(fileobj=io.BytesIO(tar_gz_bytes))
+    for m in tf.getmembers():
+        if not m.isfile():
+            continue
+        payload = tf.extractfile(m).read()
+        n = payload.count(b"\r\n")
+        if n:
+            print(f"  自检失败：{label} 中 {m.name} 含 {n} 处 CRLF 行尾")
+            sys.exit(1)
 
 
 def build_ipk(debian_binary: bytes, data_gz: bytes, control_gz: bytes) -> bytes:
@@ -154,13 +208,13 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
  含 cron 看门狗持续自愈。
 """
 
-    with open(os.path.join(ctrl_dir, "control"), "w", encoding="utf-8") as f:
+    with open(os.path.join(ctrl_dir, "control"), "w", encoding="utf-8", newline="\n") as f:
         f.write(control)
 
-    with open(os.path.join(ctrl_dir, "conffiles"), "w", encoding="utf-8") as f:
+    with open(os.path.join(ctrl_dir, "conffiles"), "w", encoding="utf-8", newline="\n") as f:
         f.write("/etc/config/ovpn-kit\n")
 
-    with open(os.path.join(ctrl_dir, "postinst"), "w", encoding="utf-8") as f:
+    with open(os.path.join(ctrl_dir, "postinst"), "w", encoding="utf-8", newline="\n") as f:
         f.write(
             "#!/bin/sh\n"
             '[ -n "${IPKG_INSTROOT}" ] && exit 0\n'
@@ -171,7 +225,7 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
             "exit 0\n"
         )
 
-    with open(os.path.join(ctrl_dir, "prerm"), "w", encoding="utf-8") as f:
+    with open(os.path.join(ctrl_dir, "prerm"), "w", encoding="utf-8", newline="\n") as f:
         f.write(
             "#!/bin/sh\n"
             "rm -f /tmp/luci-indexcache* 2>/dev/null || true\n"
@@ -187,6 +241,9 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
     # 构建期自检：opkg 的 tar 解析器只认 ustar，任何扩展头都会让安装直接失败
     assert_clean("control.tar.gz", control_gz)
     assert_clean("data.tar.gz", data_gz)
+    # 行尾自检：CRLF 会让 opkg 字段解析出错、shell 脚本失效
+    assert_no_cr("control.tar.gz", control_gz)
+    assert_no_cr("data.tar.gz", data_gz)
 
     blob = build_ipk(b"2.0\n", data_gz, control_gz)
 

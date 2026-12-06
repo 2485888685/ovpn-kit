@@ -37,6 +37,16 @@ install_local() {
 		chmod 755 /etc/init.d/ovpn-kit
 	fi
 
+	# 兜底：从 Windows 传过来的文件可能带 CRLF，脚本带 \r 会 shebang 失效
+	_clean_cr() {
+		[ -f "$1" ] || return 0
+		tr -d '\r' < "$1" > "$1.tmp.$$" 2>/dev/null && mv "$1.tmp.$$" "$1"
+		chmod "$2" "$1" 2>/dev/null
+		return 0
+	}
+	_clean_cr /usr/share/ovpn-kit/ovpn-kit.sh 755
+	_clean_cr /etc/init.d/ovpn-kit 755
+
 	cp -f "$SRC/usr/share/luci/menu.d/luci-app-ovpn-kit.json" /usr/share/luci/menu.d/
 	cp -f "$SRC/usr/share/rpcd/acl.d/luci-app-ovpn-kit.json" /usr/share/rpcd/acl.d/
 	cp -f "$SRC/www/luci-static/resources/view/ovpn-kit/overview.js" \
@@ -52,6 +62,7 @@ install_local() {
 		chmod 600 /etc/config/ovpn-kit
 		echo "    已写入默认配置"
 	fi
+	_clean_cr /etc/config/ovpn-kit 600
 
 	echo "==> 3/5 自动探测参数"
 	cp -f "$SRC/etc/uci-defaults/99-luci-app-ovpn-kit" /etc/uci-defaults/ 2>/dev/null || true
