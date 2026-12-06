@@ -15,8 +15,12 @@ config main 'main'
 	option remote_family 'auto'
 	# 家里网关，用于健康探测；留空则用 lan 网关
 	option home_probe ''
-	# 看门狗巡检间隔（分钟）
+	# 看门狗巡检间隔（分钟），仅 cron 模式使用
 	option watchdog_interval '5'
+	# 监控模式：cron = 定时巡检（分钟级）；daemon = procd 常驻守护（秒级，响应更快）
+	option mode 'cron'
+	# 常驻模式下的巡检间隔（秒）
+	option daemon_interval '30'
 	# 滑动窗口内最多重启次数，防雪崩
 	option max_restarts '6'
 	# 连续失败几次判定断线（1 = 恢复最快）

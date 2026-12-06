@@ -49,6 +49,8 @@ if [ -f /etc/config/ovpn-kit ] && command -v uci >/dev/null 2>&1; then
   OVPN_REMOTE_FAMILY=$(uci_or remote_family "${OVPN_REMOTE_FAMILY:-}")
   HOME_PROBE=$(uci_or home_probe "${HOME_PROBE:-}")
   WATCHDOG_INTERVAL=$(uci_or watchdog_interval "${WATCHDOG_INTERVAL:-}")
+  WATCHDOG_MODE=$(uci_or mode "${WATCHDOG_MODE:-}")
+  DAEMON_INTERVAL=$(uci_or daemon_interval "${DAEMON_INTERVAL:-}")
   MAX_RESTARTS_PER_HOUR=$(uci_or max_restarts "${MAX_RESTARTS_PER_HOUR:-}")
   PROBE_FAIL_THRESHOLD=$(uci_or fail_threshold "${PROBE_FAIL_THRESHOLD:-}")
   OPENCLASH=$(uci_or openclash "${OPENCLASH:-}")
@@ -78,6 +80,9 @@ FAKE_FILTER_DOMAIN="${FAKE_FILTER_DOMAIN:-}"
 VPN_ZONE_NAME="${VPN_ZONE_NAME:-vpn}"
 LAN_ZONE_NAME="${LAN_ZONE_NAME:-lan}"
 WATCHDOG_INTERVAL="${WATCHDOG_INTERVAL:-5}"
+# 监控模式：cron = 定时巡检（最小 1 分钟）；daemon = procd 常驻（秒级）
+WATCHDOG_MODE="${WATCHDOG_MODE:-cron}"
+DAEMON_INTERVAL="${DAEMON_INTERVAL:-30}"
 MAX_RESTARTS_PER_HOUR="${MAX_RESTARTS_PER_HOUR:-6}"
 PROBE_FAIL_THRESHOLD="${PROBE_FAIL_THRESHOLD:-2}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/share/ovpn-kit}"
@@ -1037,6 +1042,11 @@ cmd_rollback() {
 # ---------- 看门狗 ----------
 cmd_watch() {
   detect_config
+  watch_once
+}
+
+# 单次巡检：cron 与常驻守护共用同一套判定，避免两处逻辑漂移
+watch_once() {
   mkdir -p "$STATE_DIR" 2>/dev/null
   _cf="$STATE_DIR/watchdog.state"
   _now=$(date +%s)
@@ -1135,6 +1145,20 @@ _fails=${_fails}
 _last_restart=${_last_restart:-}
 _cnt=${_cnt:-0}
 EOF
+}
+
+# 常驻守护（由 procd 拉起）：秒级巡检，比 cron 的分钟粒度响应更快
+cmd_daemon() {
+  detect_config
+  _iv="${DAEMON_INTERVAL:-30}"
+  # 巡检间隔下限 5 秒，避免配置写错把 CPU 跑满
+  [ "$_iv" -lt 5 ] 2>/dev/null && _iv=5
+
+  say "[$(date '+%F %T')] ovpn-kit 守护启动，巡检间隔 ${_iv}s，线程 $$" 
+  while true; do
+    watch_once
+    sleep "$_iv"
+  done
 }
 
 # ---------- install / uninstall ----------
@@ -1264,31 +1288,80 @@ cmd_capabilities() {
   fi
 }
 
-# 看门狗启停：LuCI 里的开关调它，比 uninstall 安全（不动脚本本体）
-cmd_watchdog() {
+# 从 crontab 摘掉看门狗条目；摘到了返回 0
+_wd_remove_cron() {
   _ct=/etc/crontabs/root
-  case "${1:-}" in
+  if [ -f "$_ct" ] && grep -q 'ovpn-kit\.sh watch' "$_ct" 2>/dev/null; then
+    _t="${_ct}.wd.$$"
+    grep -v 'ovpn-kit\.sh watch' "$_ct" > "$_t" 2>/dev/null
+    cp -f "$_t" "$_ct"
+    rm -f "$_t"
+    /etc/init.d/cron restart >/dev/null 2>&1
+    return 0
+  fi
+  return 1
+}
+
+# 停掉 procd 常驻守护
+_wd_stop_daemon() {
+  [ -x /etc/init.d/ovpn-kit ] || return 1
+  /etc/init.d/ovpn-kit stop >/dev/null 2>&1
+  /etc/init.d/ovpn-kit disable >/dev/null 2>&1
+  return 0
+}
+
+# 看门狗启停：支持两种模式
+#   cron   —— 定时巡检，最小 1 分钟粒度
+#   daemon —— procd 常驻，秒级巡检，响应更快
+cmd_watchdog() {
+  _act="${1:-}"
+  _mode="${2:-}"
+  [ -z "$_mode" ] && _mode="${WATCHDOG_MODE:-cron}"
+
+  case "$_act" in
     on)
-      install_cron ;;
+      case "$_mode" in
+        daemon)
+          _wd_remove_cron >/dev/null 2>&1
+          if [ -x /etc/init.d/ovpn-kit ]; then
+            /etc/init.d/ovpn-kit enable >/dev/null 2>&1
+            /etc/init.d/ovpn-kit restart >/dev/null 2>&1
+            ok "常驻守护已启用（每 ${DAEMON_INTERVAL}s 巡检），cron 条目已移除"
+          else
+            bad "缺少 /etc/init.d/ovpn-kit，无法启用常驻模式"
+            return 1
+          fi ;;
+        *)
+          _wd_stop_daemon >/dev/null 2>&1
+          install_cron ;;
+      esac ;;
     off)
-      if [ -f "$_ct" ] && grep -q 'ovpn-kit\.sh watch' "$_ct" 2>/dev/null; then
-        _t="${_ct}.wd.$$"
-        grep -v 'ovpn-kit\.sh watch' "$_ct" > "$_t" 2>/dev/null
-        cp -f "$_t" "$_ct"
-        rm -f "$_t"
-        /etc/init.d/cron restart >/dev/null 2>&1
+      _c=0; _d=0
+      _wd_remove_cron >/dev/null 2>&1 && _c=1
+      _wd_stop_daemon >/dev/null 2>&1 && _d=1
+      if [ "$_c" = "1" ] || [ "$_d" = "1" ]; then
         ok "看门狗已停止"
       else
         inf "看门狗本来就没在运行"
       fi ;;
     status)
+      _found=0
       if crontab -l 2>/dev/null | grep -q 'ovpn-kit\.sh watch'; then
-        ok "看门狗运行中"
-      else
-        warn "看门狗未运行"
-      fi ;;
+        ok "定时巡检运行中（cron，每 ${WATCHDOG_INTERVAL} 分钟）"
+        _found=1
+      fi
+      if [ -x /etc/init.d/ovpn-kit ] && /etc/init.d/ovpn-kit enabled 2>/dev/null; then
+        if pgrep -f 'ovpn-kit.sh daemon' >/dev/null 2>&1; then
+          ok "常驻守护运行中（procd，每 ${DAEMON_INTERVAL}s）"
+        else
+          warn "常驻守护已注册但进程未运行"
+        fi
+        _found=1
+      fi
+      [ "$_found" = "0" ] && warn "看门狗未运行"
+      ;;
     *)
-      say "用法: $0 watchdog on|off|status"; return 1 ;;
+      say "用法: $0 watchdog on [cron|daemon] | off | status"; return 1 ;;
   esac
   [ "$OUTPUT_MODE" = "json" ] && json_result watchdog
 }
@@ -1308,6 +1381,7 @@ case "${1:-doctor}" in
   job)      shift; cmd_job "$@" ;;
   result)   cmd_result ;;
   watchdog) shift; cmd_watchdog "$@" ;;
+  daemon)   cmd_daemon ;;
   capabilities|cap) cmd_capabilities ;;
   *)        say "用法: $0 {doctor|fix|watch|install|uninstall|rollback|status|backup|version|run|job|result|capabilities}"; exit 1 ;;
 esac

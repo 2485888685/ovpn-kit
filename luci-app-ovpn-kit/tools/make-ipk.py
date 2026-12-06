@@ -2,12 +2,22 @@
 """
 make-ipk.py —— 不依赖 OpenWrt SDK，直接构造 opkg 可安装的 .ipk
 
-ipk 本质是 ar 归档，内含：
-  debian-binary   内容为 "2.0\n"
-  control.tar.gz  ./control ./postinst ./prerm ./conffiles
-  data.tar.gz     以 ./ 开头的实际文件树
+实测确认的现代 ipk 结构（OpenWrt 21.02+ / 24.10 官方源一致）：
 
-因为 luci-app-* 都是 PKGARCH=all 的纯文件包，所以无需交叉编译。
+    gzip(
+      tar(
+        ./debian-binary      内容 "2.0\\n"
+        ./data.tar.gz        实际文件树
+        ./control.tar.gz     control / postinst / prerm / conffiles
+      )
+    )
+
+三点必须同时满足，错任何一点 opkg 都会报 "Malformed package file"：
+  1. 最外层必须是 gzip；裸 ar 归档会被新版 opkg 拒收
+  2. 外层容器是 tar（ustar），不是 ar
+  3. 成员顺序 debian-binary -> data.tar.gz -> control.tar.gz
+
+因为 luci-app-* 都是 PKGARCH=all 的纯文件包，无需交叉编译。
 """
 
 import gzip
@@ -31,7 +41,8 @@ def norm(info: tarfile.TarInfo) -> tarfile.TarInfo:
 
     if info.isdir():
         info.mode = 0o755
-    elif info.name.endswith(EXEC_SUFFIX):
+    elif info.name.endswith(EXEC_SUFFIX) or "/init.d/" in info.name:
+        # init.d 下的服务脚本文件名不带 .sh，必须单独放行，否则 procd 拉不起来
         info.mode = 0o755
     else:
         info.mode = 0o644
@@ -39,6 +50,7 @@ def norm(info: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def tar_gz(src_dir: str) -> bytes:
+    """把一个目录打成 ./ 开头的 tar.gz。"""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for name in sorted(os.listdir(src_dir)):
@@ -47,24 +59,28 @@ def tar_gz(src_dir: str) -> bytes:
     return buf.getvalue()
 
 
-def ar_archive(members) -> bytes:
-    out = io.BytesIO()
-    out.write(b"!<arch>\n")
-    for name, data in members:
-        field = (name + "/")[:16].ljust(16)
-        header = (
-            f"{field}"
-            f"{int(time.time()):<12}"
-            f"{'0':<6}{'0':<6}"
-            f"{'100644':<8}"
-            f"{len(data):<10}"
-            "`\n"
-        )
-        out.write(header.encode("ascii"))
-        out.write(data)
-        if len(data) % 2:
-            out.write(b"\n")
-    return out.getvalue()
+def build_ipk(debian_binary: bytes, data_gz: bytes, control_gz: bytes) -> bytes:
+    """
+    外层用 tar(ustar) 包住三个成员，再整体 gzip。
+    顺序按实测的官方包：debian-binary -> data.tar.gz -> control.tar.gz。
+    """
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+        for name, payload in (
+            ("./debian-binary", debian_binary),
+            ("./data.tar.gz", data_gz),
+            ("./control.tar.gz", control_gz),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = "root"
+            info.gname = "root"
+            info.mtime = int(time.time())
+            tf.addfile(info, io.BytesIO(payload))
+    return gzip.compress(buf.getvalue(), compresslevel=9, mtime=0)
 
 
 def main():
@@ -74,7 +90,7 @@ def main():
 
     src, out_path, version, pkg_name, depends = sys.argv[1:6]
 
-    # 临时目录放在系统 temp，避免污染 dist/
+    # 临时目录放系统 temp，避免污染 dist/
     work = tempfile.mkdtemp(prefix="ipk-work-")
     ctrl_dir = os.path.join(work, "control")
     os.makedirs(ctrl_dir, exist_ok=True)
@@ -126,14 +142,9 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
     os.chmod(os.path.join(ctrl_dir, "postinst"), 0o755)
     os.chmod(os.path.join(ctrl_dir, "prerm"), 0o755)
 
-    ctrl_tar = tar_gz(ctrl_dir)
-    data_tar = tar_gz(src)
-
-    blob = ar_archive([
-        ("debian-binary", b"2.0\n"),
-        ("control.tar.gz", ctrl_tar),
-        ("data.tar.gz", data_tar),
-    ])
+    control_gz = tar_gz(ctrl_dir)
+    data_gz = tar_gz(src)
+    blob = build_ipk(b"2.0\n", data_gz, control_gz)
 
     with open(out_path, "wb") as f:
         f.write(blob)

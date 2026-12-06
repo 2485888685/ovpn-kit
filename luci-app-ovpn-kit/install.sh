@@ -25,10 +25,17 @@ install_local() {
 	         /usr/share/rpcd/acl.d \
 	         /www/luci-static/resources/view/ovpn-kit \
 	         /etc/uci-defaults \
+	         /etc/init.d \
 	         /etc/config
 
 	cp -f "$SRC/usr/share/ovpn-kit/ovpn-kit.sh" /usr/share/ovpn-kit/ovpn-kit.sh
 	chmod 755 /usr/share/ovpn-kit/ovpn-kit.sh
+
+	# procd 常驻守护（可选，界面上开启才启用）
+	if [ -f "$SRC/etc/init.d/ovpn-kit" ]; then
+		cp -f "$SRC/etc/init.d/ovpn-kit" /etc/init.d/ovpn-kit
+		chmod 755 /etc/init.d/ovpn-kit
+	fi
 
 	cp -f "$SRC/usr/share/luci/menu.d/luci-app-ovpn-kit.json" /usr/share/luci/menu.d/
 	cp -f "$SRC/usr/share/rpcd/acl.d/luci-app-ovpn-kit.json" /usr/share/rpcd/acl.d/
@@ -67,6 +74,7 @@ install_local() {
 	fi
 	[ -f /www/luci-static/resources/view/ovpn-kit/overview.js ] && echo "    页面: 已就位"
 	[ -f /usr/share/rpcd/acl.d/luci-app-ovpn-kit.json ] && echo "    权限: 已就位"
+	[ -x /etc/init.d/ovpn-kit ] && echo "    守护: 已就位（常驻模式用，默认不启动）"
 
 	echo ""
 	echo "安装完成。用浏览器打开："

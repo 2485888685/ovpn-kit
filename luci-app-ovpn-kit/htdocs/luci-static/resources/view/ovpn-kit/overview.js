@@ -305,33 +305,54 @@ return view.extend({
 		var self = this;
 		var enabled = uci.get('ovpn-kit', 'main', 'enabled') === '1';
 		var interval = uci.get('ovpn-kit', 'main', 'watchdog_interval') || '5';
+		var mode = uci.get('ovpn-kit', 'main', 'mode') || 'cron';
+		var dInterval = uci.get('ovpn-kit', 'main', 'daemon_interval') || '30';
 
 		var cb = E('input', { id: 'okv-wd-enabled', type: 'checkbox', style: 'margin-right:8px' });
 		cb.checked = enabled;
 
+		var sel = E('select', { id: 'okv-wd-mode', class: 'cbi-input-select' }, [
+			E('option', { value: 'cron' }, [ '定时巡检（分钟级，占用最低）' ]),
+			E('option', { value: 'daemon' }, [ '常驻守护（秒级，掉线即响应）' ])
+		]);
+		sel.value = mode;
+
 		var iv = E('input', {
 			id: 'okv-wd-interval', type: 'text', class: 'cbi-input-text',
-			style: 'width:80px;text-align:center'
+			style: 'width:70px;text-align:center'
 		});
 		iv.value = interval;
+
+		var dv = E('input', {
+			id: 'okv-wd-dinterval', type: 'text', class: 'cbi-input-text',
+			style: 'width:70px;text-align:center'
+		});
+		dv.value = dInterval;
 
 		return E('div', { class: 'cbi-section' }, [
 			E('h3', {}, [ '看门狗（自动修复）' ]),
 			E('p', { class: 'cbi-section-descr' }, [
-				'开启后按间隔巡检隧道状态，连续失败自动重启 OpenVPN，并跟踪 DDNS 前缀变化。'
+				'开启后持续巡检隧道，判定同时满足三项才算健康：进程存在、接口拿到地址、家里网关 ping 通。任一不满足即自动重启，并跟踪 DDNS 前缀变化。'
 			]),
 			E('div', { class: 'cbi-value' }, [
 				E('label', { class: 'cbi-value-title' }, [ '启用看门狗' ]),
 				E('div', { class: 'cbi-value-field' }, [
 					cb,
-					E('span', { class: 'cbi-value-description' }, [ '注册 cron 定时自检' ])
+					E('span', { class: 'cbi-value-description' }, [ '自动巡检并自愈' ])
 				])
+			]),
+			E('div', { class: 'cbi-value' }, [
+				E('label', { class: 'cbi-value-title' }, [ '监控模式' ]),
+				E('div', { class: 'cbi-value-field' }, [ sel ])
 			]),
 			E('div', { class: 'cbi-value' }, [
 				E('label', { class: 'cbi-value-title' }, [ '巡检间隔' ]),
 				E('div', { class: 'cbi-value-field' }, [
 					iv,
-					E('span', { class: 'cbi-value-description' }, [ '分钟，建议 5；改完点保存生效' ])
+					E('span', { class: 'cbi-value-description' }, [ '分钟（定时模式）' ]),
+					E('span', { style: 'display:inline-block;width:16px' }, [ '' ]),
+					dv,
+					E('span', { class: 'cbi-value-description' }, [ '秒（常驻模式，最小 5）' ])
 				])
 			]),
 			E('div', { class: 'okv-actions' }, [
@@ -476,27 +497,41 @@ return view.extend({
 		var btn = ev && ev.target;
 		var cb = byId('okv-wd-enabled');
 		var iv = byId('okv-wd-interval');
+		var dv = byId('okv-wd-dinterval');
+		var sm = byId('okv-wd-mode');
+
 		var enabled = cb && cb.checked ? '1' : '0';
 		var interval = iv ? (iv.value || '5').replace(/\D/g, '') : '5';
+		var dInterval = dv ? (dv.value || '30').replace(/\D/g, '') : '30';
+		var mode = sm ? sm.value : 'cron';
 
 		if (!interval || interval === '0') interval = '5';
+		/* 常驻间隔过小会让 ping 探测互相叠加，低于 5 秒一律按 30 处理 */
+		if (!dInterval || parseInt(dInterval, 10) < 5) dInterval = '30';
 
 		if (btn) btn.disabled = true;
 
 		uci.set('ovpn-kit', 'main', 'enabled', enabled);
 		uci.set('ovpn-kit', 'main', 'watchdog_interval', interval);
+		uci.set('ovpn-kit', 'main', 'mode', mode);
+		uci.set('ovpn-kit', 'main', 'daemon_interval', dInterval);
+
+		var args = (enabled === '1') ? [ 'watchdog', 'on', mode ] : [ 'watchdog', 'off' ];
 
 		return uci.save()
 			.then(function() { return uci.commit('ovpn-kit'); })
-			.then(function() {
-				/* 提交后再调引擎，让它按最新配置重写 cron */
-				return run([ 'watchdog', enabled === '1' ? 'on' : 'off' ]);
-			})
+			.then(function() { return run(args); })
 			.then(function(res) {
 				var out = ((res && res.stdout) || '').trim();
-				ui.addNotification(null, E('p', {}, [
-					enabled === '1' ? '看门狗已启用（每 ' + interval + ' 分钟）' : '看门狗已停止'
-				]), 'info');
+				var msg;
+				if (enabled === '1') {
+					msg = (mode === 'daemon')
+						? '看门狗已启用：常驻守护，每 ' + dInterval + ' 秒巡检'
+						: '看门狗已启用：定时巡检，每 ' + interval + ' 分钟';
+				} else {
+					msg = '看门狗已停止';
+				}
+				ui.addNotification(null, E('p', {}, [ msg ]), 'info');
 				return out;
 			})
 			.catch(function(err) {

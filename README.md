@@ -223,6 +223,19 @@ sh install.sh local
 - **一键修复**：二次确认后异步执行，日志实时滚动，不会卡住页面
 - **看门狗开关**：勾选即注册 cron，改间隔立即生效，不用碰命令行
 
+### 两种监控模式
+
+界面上的「监控模式」决定异常多久被发现：
+
+| 模式 | 机制 | 巡检间隔 | 掉线到自愈 | 适用 |
+|---|---|---|---|---|
+| 定时巡检 | cron 调 `watch` | 1~60 分钟 | 最坏一个间隔 | 省资源，日常够用 |
+| **常驻守护** | procd 托管 `daemon` | 5~300 秒（默认 30） | 最坏一个间隔 | 要求快速恢复 |
+
+常驻守护由 `/etc/init.d/ovpn-kit` 托管，进程异常退出后 procd 会在 5 秒后重拉。两种模式互斥，切换时会自动清理另一种的注册项，不会重复巡检。
+
+判定口径两种模式完全一致（同一份 `watch_once` 代码）：**进程存在 + 接口拿到 IPv4 地址 + 家里网关 ping 通**，三项同时满足才算健康。任一不满足即触发重启，并受滑动窗口限流保护。
+
 ### 关键设计
 
 **为什么要有 `run` / `job` 这套异步机制**：`fix` 最坏要跑 60 秒以上（等隧道建连、等 OpenClash 重启），而 LuCI 的 `fs.exec` 走 rpcd，长任务会被超时掐断。所以界面点按钮后只是启动一个后台任务拿到 ID，再每 1.2 秒轮询日志，直到状态文件出现 `done:`。
@@ -245,7 +258,9 @@ cd luci-app-ovpn-kit
 sh build.sh
 ```
 
-产物在 `dist/`：一个是 `tar.gz`（解压即用的绿色包），一个是 `.ipk`（LuCI 上传安装）。ipk 由 `tools/make-ipk.py` 直接构造 ar 归档，不依赖 buildroot。
+产物在 `dist/`：一个是 `tar.gz`（解压即用的绿色包），一个是 `.ipk`（LuCI 上传安装）。ipk 由 `tools/make-ipk.py` 直接构造，不依赖 buildroot。
+
+> 现代 ipk 是 `gzip → tar → debian-binary + data.tar.gz + control.tar.gz` 三层结构，**不是**传统的裸 ar 归档。用 ar 生成会被 opkg 报 `pkg_init_from_file: Malformed package file`，这是实测确认过的。
 
 ---
 
