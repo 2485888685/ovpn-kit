@@ -213,12 +213,14 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 
 **方式 1：从 Release 下载（最省事）**
 
-到仓库的 Releases 页下载 `luci-app-ovpn-kit_<版本>_all.ipk`，然后 LuCI → 系统 → 软件包 → 上传软件包，装完刷新页面。
+打开 **[Releases 页面](https://github.com/2485888685/ovpn-kit/releases)**，在最新版本下的 `Assets` 里下载 `luci-app-ovpn-kit_<版本>-<release>_all.ipk`，然后 LuCI → 系统 → 软件包 → 上传软件包，装完刷新页面。
+
+> Releases 入口在仓库首页**右侧边栏**，不在顶部导航栏。直接访问 `https://github.com/2485888685/ovpn-kit/releases` 也可以。
 
 也可以在路由器上直接装：
 
 ```sh
-wget -O /tmp/okv.ipk '<Release 里的 ipk 直链>'
+wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.2.2/luci-app-ovpn-kit_1.2.2-1_all.ipk'
 opkg install /tmp/okv.ipk
 ```
 
