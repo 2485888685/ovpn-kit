@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.3.1"
+OVPN_KIT_VERSION="1.3.2"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -1455,8 +1455,16 @@ _update_query() {
   fi
   if printf '%s' "$_body" | grep -q '"message"'; then
     # 404 / 403 限流都会走到这里，把 GitHub 给的原因带出去
-    _u_err="$(printf '%s' "$_body" | grep -o '"message": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')"
-    _u_err="GitHub 返回：${_u_err:-未知错误}"
+    _api_err="$(printf '%s' "$_body" | grep -o '"message": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')"
+    _api_err="GitHub 返回：${_api_err:-未知错误}"
+    # 未认证的 API 每小时只有 60 次配额，限流是常态而非异常。
+    # 此时响应体非空（是一段错误 JSON），不能据此判定「网络不可达」，
+    # 网页通道通常仍然可用，必须先试一次。
+    if _update_query_web; then
+      _u_err=""
+      return 0
+    fi
+    _u_err="$_api_err"
     return 1
   fi
   _u_latest=$(printf '%s\n' "$_body" | grep -o '"tag_name": *"[^"]*"' | head -n1 | sed 's/.*"\([^"]*\)"$/\1/')
@@ -1484,7 +1492,14 @@ cmd_update_status() {
   if [ -f "$RUN_DIR/update.json" ]; then
     # 缓存里的 current 可能是升级前写的，用当前运行的版本覆盖，
     # 避免刚升级完页面还显示旧版本号
-    sed "s/\"current\":\"[^\"]*\"/\"current\":\"$OVPN_KIT_VERSION\"/" "$RUN_DIR/update.json"
+    _st=$(sed "s/\"current\":\"[^\"]*\"/\"current\":\"$OVPN_KIT_VERSION\"/" "$RUN_DIR/update.json")
+    # update_available 同样按升级前的版本算出来的。刚装上新版本、缓存还没刷新时，
+    # 会出现「当前 1.3.1，有新版本 v1.3.1」这种自相矛盾，这里就地纠正。
+    _lat=$(printf '%s' "$_st" | grep -o '"latest":"[^"]*"' | sed 's/.*:"//; s/"$//')
+    if [ -n "$_lat" ] && ! ver_gt "$_lat" "$OVPN_KIT_VERSION"; then
+      _st=$(printf '%s' "$_st" | sed 's/"update_available":1/"update_available":0/')
+    fi
+    printf '%s\n' "$_st"
   else
     printf '{"current":"%s","latest":"","update_available":0,"url":"","repo":"%s","error":"","checked_at":""}\n' \
       "$OVPN_KIT_VERSION" "$(jesc "${UPDATE_REPO:-}")"

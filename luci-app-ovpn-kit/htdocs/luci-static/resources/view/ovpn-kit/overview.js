@@ -134,6 +134,7 @@ return view.extend({
 				'诊断并修复 OpenWrt 上 OpenVPN 客户端的连接故障。所有修改前自动备份，可回滚。'
 			]),
 			this.style(),
+			E('div', { id: 'okv-ver-banner' }, [ this.renderVersionBanner() ]),
 			E('div', { id: 'okv-status' }, [ this.renderStatus() ]),
 			E('div', { id: 'okv-progress', style: 'display:none' }),
 			E('div', { id: 'okv-groups' }, [ this.renderGroups() ]),
@@ -149,7 +150,92 @@ return view.extend({
 			setTimeout(function() { self.handleDiagnose(null); }, 150);
 		}
 
+		/* 版本缓存过期就后台静默检查一次；不占进度条、不阻塞首屏 */
+		if (self.updateCacheStale()) {
+			setTimeout(function() { self.silentUpdateCheck(); }, 600);
+		}
+
 		return E('div', { class: 'cbi-map' }, nodes);
+	},
+
+	/* ---------------- 版本提示 ---------------- */
+
+	/*
+	 * 解析引擎写出的时间戳，形如 2026-12-06T15:46:39+0800。
+	 * 解析不了就返回 0，调用方按「未知」处理，不会因此反复触发检查。
+	 */
+	updateCacheStale: function() {
+		var u = state.update || {};
+		if (!u.checked_at) return true;
+
+		var m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})([+-])(\d{2})(\d{2})$/.exec(u.checked_at);
+		if (!m) return false;
+
+		var asUTC = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+		var offMin = (m[7] === '-' ? -1 : 1) * (parseInt(m[8], 10) * 60 + parseInt(m[9], 10));
+		var age = Date.now() - (asUTC - offMin * 60000);
+
+		/* 时钟回拨导致的负值一律当作过期，避免永远不检查 */
+		if (age < 0) return true;
+		return age > 6 * 3600 * 1000;
+	},
+
+	renderVersionBanner: function() {
+		var u = state.update || {};
+		var hasNew = u.update_available === 1 || u.update_available === true;
+		var self = this;
+
+		if (!hasNew) return E('div', { style: 'display:none' });
+
+		return E('div', { class: 'okv-vbanner' }, [
+			E('span', { class: 'okv-vbanner-text' }, [
+				'有新版本可用：',
+				E('strong', {}, [ u.latest || '—' ]),
+				'（当前 ' + (u.current || '—') + '）'
+			]),
+			E('button', {
+				class: 'btn cbi-button cbi-button-apply',
+				click: function(ev) { self.handleUpdateInstall(ev); }
+			}, [ '立即升级' ]),
+			E('button', {
+				class: 'btn cbi-button',
+				click: function() {
+					var el = document.getElementById('okv-update');
+					if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+				}
+			}, [ '查看详情' ])
+		]);
+	},
+
+	/*
+	 * 静默检查：不占进度条、不弹错误框。
+	 * 自动触发的检查失败不该打扰用户——网络不通时他们并没有主动操作。
+	 */
+	silentUpdateCheck: function() {
+		var self = this;
+
+		try {
+			if (window.sessionStorage.getItem('okv-autocheck') === '1')
+				return Promise.resolve();
+			window.sessionStorage.setItem('okv-autocheck', '1');
+		} catch (e) { /* 隐私模式禁用 storage 时照常检查 */ }
+
+		return run([ 'run', 'update check' ])
+			.then(function(res) {
+				var id = ((res && res.stdout) || '').trim();
+				if (!/^\d+$/.test(id)) throw new Error('无法启动检查');
+				return pollJob(id, null);
+			})
+			.then(function() { return run([ 'update', 'status' ]); })
+			.then(function(res) {
+				state.update = parseJSON(res) || {};
+				/* 元素还没挂载时 mount 会抛错，先确认存在再局部刷新 */
+				if (document.getElementById('okv-update'))
+					mount('okv-update', self.renderUpdate());
+				if (document.getElementById('okv-ver-banner'))
+					mount('okv-ver-banner', self.renderVersionBanner());
+			})
+			.catch(function() { /* 静默忽略 */ });
 	},
 
 	/* ---------------- 样式 ---------------- */
@@ -191,6 +277,12 @@ return view.extend({
 				'border-top-color:#1e88e5;border-radius:50%;animation:okv-rot .8s linear infinite}',
 			'@keyframes okv-rot{to{transform:rotate(360deg)}}',
 			'@media (prefers-reduced-motion: reduce){.okv-spin{animation:none}}',
+			'.okv-vbanner{display:flex;align-items:center;gap:10px;flex-wrap:wrap;' +
+				'padding:10px 14px;margin-bottom:14px;border-radius:8px;' +
+				'border:1px solid rgba(30,136,229,.45);background:rgba(30,136,229,.10)}',
+			'.okv-vbanner-text{font-size:14px;line-height:1.5}',
+			'.okv-vbanner .btn{margin-left:0}',
+			'.okv-vbanner-text+.btn{margin-left:auto}',
 			'.okv-foot{margin-top:18px;font-size:11px;opacity:.6;line-height:1.6;word-break:break-all}'
 		].join('\n');
 
@@ -589,6 +681,7 @@ return view.extend({
 			.then(function(res) {
 				state.update = parseJSON(res) || {};
 				mount('okv-update', self.renderUpdate());
+				mount('okv-ver-banner', self.renderVersionBanner());
 			})
 			.catch(function(err) {
 				ui.addNotification(null, E('p', {}, [ '检查失败：' + err ]), 'danger');
@@ -622,6 +715,7 @@ return view.extend({
 				.then(function(res) {
 					state.update = parseJSON(res) || {};
 					mount('okv-update', self.renderUpdate());
+					mount('okv-ver-banner', self.renderVersionBanner());
 					ui.addNotification(null, E('p', {},
 						[ '升级任务已结束。若版本号未变，说明已是最新或校验被拒，可重新「检查更新」确认。' ]), 'info');
 				})

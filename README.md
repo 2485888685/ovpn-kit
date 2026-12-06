@@ -220,15 +220,15 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 也可以在路由器上直接装：
 
 ```sh
-wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.3.1/luci-app-ovpn-kit_1.3.1-1_all.ipk'
+wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.3.2/luci-app-ovpn-kit_1.3.2-1_all.ipk'
 opkg install /tmp/okv.ipk
 ```
 
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.3.1.tar.gz
-cd luci-app-ovpn-kit-1.3.1
+tar xzf luci-app-ovpn-kit-1.3.2.tar.gz
+cd luci-app-ovpn-kit-1.3.2
 sh install.sh 192.168.1.1
 ```
 
@@ -295,12 +295,32 @@ uci commit ovpn-kit
 /usr/share/ovpn-kit/ovpn-kit.sh update check
 ```
 
+版本查询有两条通道，任一可用即可：
+
+| 顺序 | 通道 | 说明 |
+|---|---|---|
+| 1 | `api.github.com` | 返回结构化 JSON，最精确；但未认证请求**每小时只有 60 次配额** |
+| 2 | `github.com` 网页 | 用 `releases.atom`（约 2KB）取版本号，再用 `expanded_assets` 取下载地址和校验和地址 |
+
+限流（`API rate limit exceeded`）会自动切到第二条通道，功能不受影响。只有当两条通道都不可用时，才会报错。
+
+#### 在 LuCI 里升级
+
+打开「服务 → OpenVPN 自愈」时，页面会在后台自动检查一次更新，不需要先点按钮：
+
+- 检查结果缓存 6 小时，期间再次打开页面直接读缓存，不重复请求 GitHub
+- 发现新版本时，**页面顶部出现蓝色横幅**「有新版本可用：vX.Y.Z（当前 vA.B.C）」，带「立即升级」按钮
+- 自动检查失败不弹错误框——用户没主动操作，不该被打扰；手动点「检查更新」才会显示失败原因
+
+页面下方「版本与升级」区域可以看当前版本、最新版本、上次检查时间，以及自动更新的开关。
+
+升级走异步任务，日志实时滚动，不会因为 `opkg` 耗时而被 RPC 超时掐断。
+
 #### 自动更新
 
 ```sh
 # 每天 04:17 检查，有新版本只写日志
 /usr/share/ovpn-kit/ovpn-kit.sh update auto on check
-
 # 每天 04:17 检查并自动安装
 /usr/share/ovpn-kit/ovpn-kit.sh update auto on install
 
