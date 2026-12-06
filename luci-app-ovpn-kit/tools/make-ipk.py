@@ -50,13 +50,52 @@ def norm(info: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def tar_gz(src_dir: str) -> bytes:
-    """把一个目录打成 ./ 开头的 tar.gz。"""
+    """
+    把一个目录打成 ./ 开头的 tar.gz。
+
+    必须用 USTAR 格式：Python 默认的 PAX 会为每个成员额外写一个
+    @PaxHeader（typeflag 'x'），opkg 的 tar 解析器不认，直接报
+    "get_header_tar: Unknown typeflag: 0x78"。
+    """
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
         for name in sorted(os.listdir(src_dir)):
             path = os.path.join(src_dir, name)
             tf.add(path, arcname="./" + name, recursive=True, filter=norm)
     return buf.getvalue()
+
+
+def scan_bad_headers(raw: bytes) -> list:
+    """
+    按 512 字节块扫原始 tar，找出 opkg 不认的扩展头。
+    直接扫字节，不用 tarfile——它会静默吞掉 PaxHeader，看不到真实情况。
+    """
+    bad = []
+    pos = 0
+    while pos + 512 <= len(raw):
+        hdr = raw[pos:pos + 512]
+        if hdr == b"\x00" * 512:
+            break
+        tf = hdr[156:157]
+        if tf in (b"x", b"g", b"L", b"K"):
+            bad.append(hdr[0:100].rstrip(b"\x00").decode("utf-8", "replace"))
+        size_field = hdr[124:136].strip(b"\x00 ")
+        try:
+            size = int(size_field, 8) if size_field else 0
+        except ValueError:
+            size = 0
+        pos += 512 + ((size + 511) // 512) * 512
+    return bad
+
+
+def assert_clean(label: str, tar_gz_bytes: bytes) -> None:
+    """构建期自检：任何一个内层 tar 里出现扩展头就立刻失败。"""
+    bad = scan_bad_headers(gzip.decompress(tar_gz_bytes))
+    if bad:
+        print(f"  自检失败：{label} 含 {len(bad)} 个 PAX 扩展头，opkg 会拒绝安装")
+        for b in bad[:5]:
+            print(f"    - {b}")
+        sys.exit(1)
 
 
 def build_ipk(debian_binary: bytes, data_gz: bytes, control_gz: bytes) -> bytes:
@@ -144,7 +183,18 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
 
     control_gz = tar_gz(ctrl_dir)
     data_gz = tar_gz(src)
+
+    # 构建期自检：opkg 的 tar 解析器只认 ustar，任何扩展头都会让安装直接失败
+    assert_clean("control.tar.gz", control_gz)
+    assert_clean("data.tar.gz", data_gz)
+
     blob = build_ipk(b"2.0\n", data_gz, control_gz)
+
+    # 外层容器也校验一遍
+    outer_bad = scan_bad_headers(gzip.decompress(blob))
+    if outer_bad:
+        print(f"  自检失败：外层 tar 含 {len(outer_bad)} 个扩展头")
+        sys.exit(1)
 
     with open(out_path, "wb") as f:
         f.write(blob)
