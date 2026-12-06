@@ -29,7 +29,8 @@ import tarfile
 import tempfile
 import time
 
-EXEC_SUFFIX = (".sh", "/postinst", "/prerm")
+# opkg 会直接 execve 这些脚本，必须带可执行位，否则返回 126 / Permission denied
+BASE_EXEC = ("postinst", "prerm")
 TEXT_EXT = (".sh", ".js", ".json", ".conf", ".md", ".txt", ".py", ".lua", ".css", ".html")
 TEXT_NAMES = ("control", "postinst", "prerm", "conffiles")
 
@@ -38,12 +39,21 @@ def _is_text(name: str) -> bool:
     base = os.path.basename(name)
     if base in TEXT_NAMES:
         return True
+    if "/etc/config/" in name:
+        # UCI 配置文件没有扩展名，但在 data.tar.gz 里同样是文本
+        return True
     return os.path.splitext(base)[1].lower() in TEXT_EXT
 
 
 def _exec_mode(name: str) -> int:
+    """
+    注意用 basename 做匹配时不能再带前导斜杠：
+    basename("postinst") 是 "postinst"，endswith("/postinst") 永远为假。
+    """
     base = os.path.basename(name)
-    if base.endswith(EXEC_SUFFIX) or "/init.d/" in name:
+    if base.endswith(".sh") or base in BASE_EXEC:
+        return 0o755
+    if "/init.d/" in name:
         # init.d 下的服务脚本文件名不带 .sh，必须单独放行，否则 procd 拉不起来
         return 0o755
     return 0o644
@@ -72,12 +82,14 @@ def _add_path(tf, fs_path: str, arcname: str) -> None:
     # Windows 工作区可能带 CRLF。control 里一旦出现 \r，
     # opkg 解析出的 Architecture 就是 "all\r"，判定架构不兼容；
     # shell 脚本带 \r 则 shebang 失效，装上也无法执行。
-    if _is_text(fs_path):
+    if _is_text(arcname):
         data = data.replace(b"\r\n", b"\n")
 
     info = tarfile.TarInfo(arcname)
     info.size = len(data)
-    info.mode = _exec_mode(fs_path)
+    # 用归档路径判断权限：fs_path 在 Windows 上是反斜杠，
+    # "/init.d/" 这类判断会永远为假，导致服务脚本被写成 644
+    info.mode = _exec_mode(arcname)
     info.uid = 0
     info.gid = 0
     info.uname = "root"
@@ -176,12 +188,33 @@ def build_ipk(debian_binary: bytes, data_gz: bytes, control_gz: bytes) -> bytes:
     return gzip.compress(buf.getvalue(), compresslevel=9, mtime=0)
 
 
+def assert_exec_modes(label: str, tar_gz_bytes: bytes) -> None:
+    """
+    构建期自检：所有需要可执行的文件必须带 x 位。
+    opkg 直接 execve postinst/prerm，缺 x 位返回 126；
+    init.d 脚本缺 x 位则 procd 拉不起来。
+    """
+    tf = tarfile.open(fileobj=io.BytesIO(tar_gz_bytes))
+    for m in tf.getmembers():
+        if m.isdir():
+            continue
+        base = os.path.basename(m.name)
+        need = base in BASE_EXEC or base.endswith(".sh") or "/init.d/" in m.name
+        if need and (m.mode & 0o111) == 0:
+            print(f"  自检失败：{label} 中 {m.name} 缺可执行位（{oct(m.mode)}）")
+            sys.exit(1)
+
+
 def main():
     if len(sys.argv) != 6:
         print("用法: make-ipk.py <文件树目录> <输出.ipk> <版本> <包名> <依赖>")
         sys.exit(1)
 
     src, out_path, version, pkg_name, depends = sys.argv[1:6]
+
+    # release 号：前一版 postinst 因权限问题配置失败，提号可让 opkg
+    # 把同版本重新当作升级处理，强制重跑配置脚本
+    release = os.environ.get("IPK_RELEASE", "2")
 
     # 临时目录放系统 temp，避免污染 dist/
     work = tempfile.mkdtemp(prefix="ipk-work-")
@@ -196,7 +229,7 @@ def main():
     size_kb = max(1, total // 1024)
 
     control = f"""Package: {pkg_name}
-Version: {version}-1
+Version: {version}-{release}
 Depends: {depends}
 Section: luci
 Priority: optional
@@ -244,6 +277,9 @@ Description: OpenVPN 自愈（诊断 / 修复 / 看门狗）
     # 行尾自检：CRLF 会让 opkg 字段解析出错、shell 脚本失效
     assert_no_cr("control.tar.gz", control_gz)
     assert_no_cr("data.tar.gz", data_gz)
+    # 权限自检：control 脚本与 init.d 服务缺 x 位都会被拒绝执行
+    assert_exec_modes("control.tar.gz", control_gz)
+    assert_exec_modes("data.tar.gz", data_gz)
 
     blob = build_ipk(b"2.0\n", data_gz, control_gz)
 
