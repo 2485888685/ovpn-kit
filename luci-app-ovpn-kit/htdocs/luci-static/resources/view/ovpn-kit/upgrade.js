@@ -278,7 +278,10 @@ return view.extend({
 	startJob: function(cmd, title) {
 		var pre = this.showProgress(title);
 
-		return run([ 'run', cmd ]).then(function(res) {
+		/* cmd 可能带空格（如 'update check'）。引擎 run 子命令的参数白名单
+		 * 只放行字母数字与 - . / _，整串带空格会被判成非法参数、stdout 为空。
+		 * 这里拆成独立 argv，让引擎收到 'update' 'check' 两个参数。 */
+		return run([ 'run' ].concat(cmd.split(/\s+/))).then(function(res) {
 			var id = ((res && res.stdout) || '').trim();
 			if (!/^\d+$/.test(id))
 				throw new Error('无法启动任务：' + (((res && res.stderr) || '').trim() || '无返回'));
@@ -322,11 +325,7 @@ return view.extend({
 		if (btn) btn.disabled = true;
 
 		return this.startJob('update check', '正在检查更新…')
-			.then(function() { return run([ 'update', 'status' ]); })
-			.then(function(res) {
-				state.update = parseJSON(res) || {};
-				mount('okv-update', this.renderUpdate());
-			}.bind(this))
+			.then(function() { return this.refresh(); }.bind(this))
 			.catch(function(err) {
 				ui.addNotification(null, E('p', {}, [ '检查失败：' + ((err && err.message) || err) ]), 'danger');
 			})
@@ -407,8 +406,5 @@ return view.extend({
 				if (byId('okv-update')) mount('okv-update', self.renderUpdate());
 			})
 			.catch(function() { /* 静默忽略 */ });
-	},
-
-	handleSaveApply: function() { return this.refresh(); },
-	handleReset: function() { location.reload(); }
+	}
 });

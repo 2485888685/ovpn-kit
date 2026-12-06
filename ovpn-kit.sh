@@ -12,7 +12,7 @@
 #
 # 兼容: busybox ash / OpenWrt / mwrt(iKuai 4.x 同源固件)
 
-OVPN_KIT_VERSION="1.4.2"
+OVPN_KIT_VERSION="1.4.3"
 
 # ---------- 路径与配置加载 ----------
 SELF="$0"
@@ -1878,25 +1878,41 @@ cmd_watchdog() {
         inf "看门狗本来就没在运行"
       fi ;;
     status)
-      _found=0
+      _found=0; _cron=0; _daemon=0; _run=0
       if crontab -l 2>/dev/null | grep -q 'ovpn-kit\.sh watch'; then
         ok "定时巡检运行中（cron，每 ${WATCHDOG_INTERVAL} 分钟）"
-        _found=1
+        _found=1; _cron=1; _run=1
       fi
       if [ -x /etc/init.d/ovpn-kit ] && /etc/init.d/ovpn-kit enabled 2>/dev/null; then
+        _found=1; _daemon=1
         if pgrep -f 'ovpn-kit.sh daemon' >/dev/null 2>&1; then
           ok "常驻守护运行中（procd，每 ${DAEMON_INTERVAL}s）"
+          _run=1
         else
           warn "常驻守护已注册但进程未运行"
         fi
-        _found=1
       fi
       [ "$_found" = "0" ] && warn "看门狗未运行"
       ;;
     *)
       say "用法: $0 watchdog on [cron|daemon] | off | status"; return 1 ;;
   esac
-  [ "$OUTPUT_MODE" = "json" ] && json_result watchdog
+  # 这里不能用 json_result：它是 doctor 专用的序列化器，输出的是
+  # {version,env,summary,items,fixes}，拿它回 watchdog 会让前端解析出
+  # 一个没有 enabled 字段的对象，状态栏永远显示「未启用」。
+  if [ "$OUTPUT_MODE" = "json" ]; then
+    case "$_act" in
+      status)
+        _wd_mode=""
+        [ "$_cron" = "1" ] && _wd_mode="cron"
+        [ "$_daemon" = "1" ] && _wd_mode="daemon"
+        printf '{"enabled":%s,"running":%s,"mode":"%s","cron":%s,"daemon":%s,"interval":%s,"dinterval":%s}\n' \
+          "${_found:-0}" "${_run:-0}" "$_wd_mode" "${_cron:-0}" "${_daemon:-0}" \
+          "$(jesc "${WATCHDOG_INTERVAL:-}")" "$(jesc "${DAEMON_INTERVAL:-}")" ;;
+      *)
+        printf '{"ok":1,"action":"%s","mode":"%s"}\n' "${_act:-}" "$(jesc "${_mode:-}")" ;;
+    esac
+  fi
 }
 
 # 自动探测「家里网关」：从隧道路由与 ovpn 配置里的 route 指令反推候选，

@@ -377,7 +377,10 @@ return view.extend({
 	startJob: function(cmd, title) {
 		var pre = this.showProgress(title);
 
-		return run([ 'run', cmd ]).then(function(res) {
+		/* cmd 可能带空格（如 'update check'）。引擎 run 子命令的参数白名单
+		 * 只放行字母数字与 - . / _，整串带空格会被判成非法参数、stdout 为空。
+		 * 这里拆成独立 argv，让引擎收到 'update' 'check' 两个参数。 */
+		return run([ 'run' ].concat(cmd.split(/\s+/))).then(function(res) {
 			var id = ((res && res.stdout) || '').trim();
 
 			if (!/^\d+$/.test(id))
@@ -466,14 +469,5 @@ return view.extend({
 					if (btn) btn.disabled = false;
 				});
 		});
-	},
-
-	/* 本页没有配置项，LuCI 的「保存并应用」改为重新诊断 */
-	handleSaveApply: function() {
-		return this.handleDiagnose(null);
-	},
-
-	handleReset: function() {
-		window.location.reload();
 	}
 });

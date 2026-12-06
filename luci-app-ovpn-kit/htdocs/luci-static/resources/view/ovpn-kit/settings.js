@@ -137,12 +137,10 @@ return view.extend({
 			E('div', { class: 'okv-actions' }, [
 				E('button', {
 					class: 'btn cbi-button cbi-button-save',
-					click: function(ev) { this.handleSave(ev); }.bind(this)
+					click: function(ev) { this.doSave(ev); }.bind(this)
 				}, [ '保存设置' ])
 			]),
-			E('div', { class: 'okv-foot' }, [
-				'看门狗当前状态：' + (wd.enabled ? ('已启用（' + (wd.mode || 'cron') + '）') : '未启用')
-			])
+			E('div', { class: 'okv-foot', id: 'okv-wd-state' }, [ this.wdText(wd) ])
 		]);
 	},
 
@@ -212,6 +210,14 @@ return view.extend({
 		return sel;
 	},
 
+	/* 看门狗运行状态文案。enabled 必须来自 watchdog status --json；
+	 * 早期版本这里拿到的是 doctor 结构（没有 enabled 字段），
+	 * 于是不管实际开没开都显示「未启用」。 */
+	wdText: function(wd) {
+		wd = wd || {};
+		return '看门狗当前状态：' + (wd.enabled ? ('已启用（' + (wd.mode || 'cron') + '）') : '未启用');
+	},
+
 	handleProbeScan: function(ev) {
 		var btn = ev && ev.target;
 		var input = byId('okv-home-probe');
@@ -242,8 +248,12 @@ return view.extend({
 		});
 	},
 
-	handleSave: function(ev) {
+	/* 刻意不叫 handleSave：LuCI 看到这个名字会在页面底部再渲染一整套
+	 * 「保存并应用 / 保存 / 复位」，与页面内的「保存设置」重复，
+	 * 而底部的「保存」走的是基类空实现，点了没反应。 */
+	doSave: function(ev) {
 		var btn = ev && ev.target;
+		var self = this;
 
 		var cb = byId('okv-wd-enabled');
 		var iv = byId('okv-wd-interval');
@@ -332,6 +342,14 @@ return view.extend({
 				parts.push(autoMode === 'off' ? '自动更新已关闭' : '自动更新已开启');
 				ui.addNotification(null, E('p', {}, [ parts.join('；') ]), 'info');
 			})
+			.then(function() {
+				/* 保存后立刻回读真实状态：否则提示条说「已启用」，
+				 * 页面底部还挂着渲染时的「未启用」，自相矛盾 */
+				return run([ 'watchdog', 'status', '--json' ]).then(function(res) {
+					var el = byId('okv-wd-state');
+					if (el) el.textContent = self.wdText(parseJSON(res));
+				}).catch(function() { /* 回读失败不影响保存结果 */ });
+			})
 			.catch(function(err) {
 				ui.addNotification(null, E('p', {}, [ '保存失败：' + ((err && err.message) || err) ]), 'danger');
 			})
@@ -340,6 +358,4 @@ return view.extend({
 			});
 	},
 
-	handleSaveApply: function() { return this.handleSave(); },
-	handleReset: function() { location.reload(); }
 });

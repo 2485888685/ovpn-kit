@@ -237,15 +237,15 @@ vpn.ovpn  00-vpn-ddns.conf  fake_filter.list  openclash.yaml
 也可以在路由器上直接装：
 
 ```sh
-wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.4.2/luci-app-ovpn-kit_1.4.2-1_all.ipk'
+wget -O /tmp/okv.ipk 'https://github.com/2485888685/ovpn-kit/releases/download/v1.4.3/luci-app-ovpn-kit_1.4.3-1_all.ipk'
 opkg install /tmp/okv.ipk
 ```
 
 **方式 2：从 PC 推送**
 
 ```sh
-tar xzf luci-app-ovpn-kit-1.4.2.tar.gz
-cd luci-app-ovpn-kit-1.4.2
+tar xzf luci-app-ovpn-kit-1.4.3.tar.gz
+cd luci-app-ovpn-kit-1.4.3
 sh install.sh 192.168.1.1
 ```
 
